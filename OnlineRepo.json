@@ -1,0 +1,14 @@
+[
+  {
+    "Name": "妖星乱舞绝境战 P1-P5 整合版",
+    "Guid": "17e14802-5a33-4b52-9095-cab60576d211",
+    "Version": "1.0.0.0",
+    "Author": "Cicero 灵视 & Codaaaaaa & Usami & RyougiMio & Errer",
+    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/main/%E5%A6%96%E6%98%9F%E4%B9%B1%E8%88%9E%E7%BB%9D%E5%A2%83%E6%88%98%E6%95%B4%E5%90%88.cs",
+    "Note": "作者ID先后无意义，要是使用此脚本，请避免和其它妖星脚本一同启用。",
+    "UpdateTime": "2026-12-04T17:56:22Z",
+    "TerritoryIds": [
+      1363
+    ]
+  }
+]
