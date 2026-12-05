@@ -2,13 +2,13 @@
   {
     "Name": "妖星乱舞绝境战 P1-P5 整合版",
     "Guid": "7683ff42-5a9b-4987-a4f4-7f148597b19b",
-    "Version": "1.0.0.1",
+    "Version": "1.0.0.2",
     "Author": "Cicero 灵视 & Codaaaaaa & Usami & RyougiMio & Errer",
     "Repo": "https://github.com/MewDust/MeowKdy",
     "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/main/MewDust/MeowKdy.cs",
     "Note": "作者ID先后无意义，要是使用此脚本，请避免和其它妖星脚本一同启用。",
-    "UpdateInfo": "1.0.0.1：为整合脚本设置独立 GUID，规范在线发布信息。",
-    "UpdateTime": "2026-12-04T18:21:43Z",
+    "UpdateInfo": "1.0.0.2：按XML对齐P4石化眼站位和时序，双人按H1/H2/D4优先级分配左右眼位。",
+    "UpdateTime": "2026-12-05T00:13:19Z",
     "TerritoryIds": [
       1363
     ]

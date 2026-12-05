@@ -38,7 +38,7 @@ using System.Threading;
 using System.Threading.Tasks;
 
 namespace KodakkuScripts.DancingMad;
-[ScriptType(name: "妖星乱舞绝境战 P1-P5 整合版", territorys: [1363], guid: "7683ff42-5a9b-4987-a4f4-7f148597b19b", version: "1.0.0.1", author: "Cicero 灵视 & Codaaaaaa & Usami & RyougiMio & Errer", note: "作者ID先后无意义，要是使用此脚本，请避免和其它妖星脚本一同启用。", updateInfo: "1.0.0.1：为整合脚本设置独立 GUID，规范在线发布信息。")]
+[ScriptType(name: "妖星乱舞绝境战 P1-P5 整合版", territorys: [1363], guid: "7683ff42-5a9b-4987-a4f4-7f148597b19b", version: "1.0.0.2", author: "Cicero 灵视 & Codaaaaaa & Usami & RyougiMio & Errer", note: "作者ID先后无意义，要是使用此脚本，请避免和其它妖星脚本一同启用。", updateInfo: "1.0.0.2：按XML对齐P4石化眼站位和时序，双人按H1/H2/D4优先级分配左右眼位。")]
 public class DancingMadIntegrated : IDisposable
 {
 #region 用户设置：通用 → P1 → P2 → P3 → P4 → P5
@@ -9204,73 +9204,6 @@ public class DancingMadIntegrated : IDisposable
         }
     }
 
-    [ScriptMethod(name: "P4 诅咒之嚎 (面向指示)", eventType: EventTypeEnum.StatusAdd, eventCondition: ["StatusID:5543"])]
-    public void P4_诅咒之嚎_面向指示(Event @event, ScriptAccessory accessory)
-    {
-        using var eventScope = ScriptRuntime.Enter(accessory);
-        if (majorPhase != 4 && !skipPhaseChecks)
-        {
-            return;
-        }
-
-        if (string.Equals(@event["SourceId"], "00000000"))
-        {
-            return;
-        }
-
-        if (!convertObjectIdToDecimal(@event["TargetId"], out var targetId))
-        {
-            return;
-        }
-
-        if (targetId == accessory.Data.Me)
-        {
-            return;
-        }
-
-        int durationMilliseconds = 0;
-        try
-        {
-            durationMilliseconds = JsonConvert.DeserializeObject<int>(@event["DurationMilliseconds"]);
-        }
-        catch (Exception e)
-        {
-            accessory.Log.Error("DurationMilliseconds deserialization failed.");
-            return;
-        }
-
-        if (durationMilliseconds <= 0 || durationMilliseconds > MAXIMUM_DURATION)
-        {
-            return;
-        }
-
-        int standardDuration = 8000;
-        int delay = 0;
-        int duration = 0;
-        if (durationMilliseconds <= standardDuration)
-        {
-            delay = 0;
-            duration = durationMilliseconds;
-        }
-        else
-        {
-            delay = durationMilliseconds - standardDuration;
-            duration = standardDuration;
-        }
-
-        var currentProperties = DrawTools.Create(accessory, name: $"P4_诅咒之嚎_面向指示_{targetId}", scale: new(1, 3), owner: accessory.Data.Me, targetObject: targetId, color: accessory.Data.DefaultSafeColor, delay: delay, duration: duration);
-        if (!phase4_fakeNeoExdeathAction)
-        {
-            currentProperties.Rotation = float.Pi;
-        }
-        else
-        {
-            currentProperties.Rotation = 0;
-        }
-
-        DrawTools.Send(accessory, DrawModeEnum.Imgui, DrawTypeEnum.Arrow, currentProperties);
-    }
-
     [ScriptMethod(name: "P4 诅咒之嚎 (指示清除)", eventType: EventTypeEnum.StatusRemove, eventCondition: ["StatusID:5543"], userControl: false)]
     public void P4_诅咒之嚎_指示清除(Event @event, ScriptAccessory accessory)
     {
@@ -9292,7 +9225,6 @@ public class DancingMadIntegrated : IDisposable
 
         accessory.Method.RemoveDraw($"P4_诅咒之嚎_类型指示1_{targetId}");
         accessory.Method.RemoveDraw($"P4_诅咒之嚎_类型指示2_{targetId}");
-        accessory.Method.RemoveDraw($"P4_诅咒之嚎_面向指示_{targetId}");
     }
 
     [ScriptMethod(name: "P4 叉形闪电 (范围)", eventType: EventTypeEnum.StatusAdd, eventCondition: ["StatusID:5544"])]
@@ -10041,6 +9973,11 @@ public class DancingMadIntegrated : IDisposable
     private bool P4Guide__p4HotpotBlueSourceReady;
     private bool P4Guide__p4HotpotPurpleSourceReady;
     private bool P4Guide__p4HotpotResolved;
+    // XML 的两轮石化列表：0=无，1=背对（真眼），2=面对（假眼）。加状态时保存真假，不用后来的真伪窗口覆盖。
+    private readonly int[,] P4Guide__p4XmlPetrifyStates = new int[2, 8];
+    private readonly bool[] P4Guide__p4XmlPetrifyDrawn = new bool[2];
+    private bool P4Guide__p4XmlPetrifyTrueEye;
+    private int P4Guide__p4XmlPetrifyPhase;
     private void P4Guide_Init(ScriptAccessory accessory)
     {
         P4Guide__acc = accessory;
@@ -10102,6 +10039,10 @@ public class DancingMadIntegrated : IDisposable
             P4Guide__p4HotpotBlueSourceReady = false;
             P4Guide__p4HotpotPurpleSourceReady = false;
             P4Guide__p4HotpotResolved = false;
+            Array.Clear(P4Guide__p4XmlPetrifyStates, 0, P4Guide__p4XmlPetrifyStates.Length);
+            Array.Clear(P4Guide__p4XmlPetrifyDrawn, 0, P4Guide__p4XmlPetrifyDrawn.Length);
+            P4Guide__p4XmlPetrifyTrueEye = false;
+            P4Guide__p4XmlPetrifyPhase = 41;
         }
     }
 
@@ -10996,7 +10937,7 @@ public class DancingMadIntegrated : IDisposable
                 P4Guide_ExecuteP4ThunderShareGroup(accessory, generation, group, newTwelveDirection, 8.0f, 4000, "P4_A", false, 0);
                 break;
             case P4Guide_P4BuffGroupKind.B:
-                P4Guide_ExecuteP4PetrifyGroupB(accessory, group, newTwelveDirection);
+                P4Guide_ApplyP4PetrifyGroupMarks(accessory, group);
                 break;
             case P4Guide_P4BuffGroupKind.C:
                 P4Guide_ExecuteP4ElementGroup(accessory, group, newTwelveDirection, P4Guide_P4BuffGroupKind.C, 5500);
@@ -11005,7 +10946,7 @@ public class DancingMadIntegrated : IDisposable
                 P4Guide_ExecuteP4GroupD(accessory, generation, group, newTwelveDirection);
                 break;
             case P4Guide_P4BuffGroupKind.E:
-                P4Guide_ExecuteP4PetrifyGroupE(accessory, group, newTwelveDirection);
+                P4Guide_ApplyP4PetrifyGroupMarks(accessory, group);
                 break;
             case P4Guide_P4BuffGroupKind.F:
                 P4Guide_ExecuteP4ElementGroup(accessory, group, newTwelveDirection, P4Guide_P4BuffGroupKind.F, 4500);
@@ -11270,51 +11211,20 @@ public class DancingMadIntegrated : IDisposable
 
     }
 
-    private void P4Guide_ExecuteP4PetrifyGroupB(ScriptAccessory accessory, P4Guide_P4BuffGroup group, Vector3 newTwelveDirection)
+    private void P4Guide_ApplyP4PetrifyGroupMarks(ScriptAccessory accessory, P4Guide_P4BuffGroup group)
     {
-        var safeClock = P4Guide_FindSafeNorthSouthClock(newTwelveDirection);
-        P4Guide_ExecuteP4PetrifyGroup(accessory, group, newTwelveDirection, safeClock, 4000, "P4_B");
-    }
-
-    private void P4Guide_ExecuteP4PetrifyGroupE(ScriptAccessory accessory, P4Guide_P4BuffGroup group, Vector3 newTwelveDirection)
-    {
-        P4Guide_ExecuteP4PetrifyGroup(accessory, group, newTwelveDirection, 6.0f, 5000, "P4_E");
-    }
-
-    private void P4Guide_ExecuteP4PetrifyGroup(ScriptAccessory accessory, P4Guide_P4BuffGroup group, Vector3 newTwelveDirection, float safeClock, int duration, string drawName)
-    {
+        if (!P4Guide_EnableP4LaterMarks)
+            return;
         var petrifies = group.Records.Where(r => r.StatusId == 5543).OrderBy(r => r.PartyIndex).ToList();
-        var petrifySet = new HashSet<int>(petrifies.Select(r => r.PartyIndex));
-        var targets = new Vector3[8];
         var marks = new MarkType? [8];
         for (var i = 0; i < petrifies.Count && i < 2; i++)
         {
             P4Guide_P4BuffRecord record = petrifies[i];
-            var distance = record.State == P4Guide_P4StateTrue ? 8.0f : record.State == P4Guide_P4StateFalse ? 3.0f : 6.0f;
-            targets[record.PartyIndex] = P4Guide_P4ClockPoint(newTwelveDirection, safeClock, distance);
             marks[record.PartyIndex] = record.State == P4Guide_P4StateTrue ? (i == 0 ? MarkType.Stop1 : MarkType.Stop2) : (i == 0 ? MarkType.Bind1 : MarkType.Bind2);
-        }
-
-        var others = Enumerable.Range(0, 8).Where(i => !petrifySet.Contains(i)).OrderBy(i => i).ToList();
-        for (var i = 0; i < others.Count; i++)
-        {
-            targets[others[i]] = P4Guide_P4ClockPoint(newTwelveDirection, safeClock, 6.0f);
         }
 
         if (P4Guide_ApplyP4CommandMarksNoTimer(accessory, marks))
             P4Guide_ScheduleP4CommandMarkClear(accessory, P4Guide__generation, P4Guide_P4LaterMarkApplyDelayMs + 4000);
-        var myIndex = P4Guide_GetMyIndex(accessory);
-        P4Guide_P4BuffRecord myPetrify = petrifies.FirstOrDefault(r => r.PartyIndex == myIndex);
-        var oldPetrifyAlertEnabled = false;
-        if (myPetrify != null)
-            P4Guide_Alert(myPetrify.State == P4Guide_P4StateTrue ? "\u9762\u5411boss" : "\u4e92\u76f8\u9762\u5411");
-        if (oldPetrifyAlertEnabled && myPetrify != null)
-            P4Guide_Alert(myPetrify.State == P4Guide_P4StateTrue ? "出去背对" : "出去正对");
-        else if (oldPetrifyAlertEnabled && petrifies.Count > 0)
-            P4Guide_Alert(petrifies[0].State == P4Guide_P4StateTrue ? "背对" : "正对");
-        if (myIndex >= 0 && myIndex < 8)
-            P4Guide_DrawP4SelfGuide(accessory, $"{P4Guide_DrawPrefix}_{drawName}_Guide", $"{P4Guide_DrawPrefix}_{drawName}_Target", targets[myIndex], duration);
-        P4Guide_DebugEcho(accessory, $"P4{P4Guide_FormatP4BuffGroupKind(group.Kind)} PETRI safe={safeClock:F1} petrify={string.Join(",", petrifies.Select(r => $"{P4Guide_PartyPriorityLabel(r.PartyIndex)}:{r.State}/{(r.State == P4Guide_P4StateTrue ? "8m" : r.State == P4Guide_P4StateFalse ? "3m" : "6m")}"))} idle=6m");
     }
 
     private void P4Guide_ExecuteP4ElementGroup(ScriptAccessory accessory, P4Guide_P4BuffGroup group, Vector3 newTwelveDirection, P4Guide_P4BuffGroupKind kind, int duration)
@@ -11394,25 +11304,6 @@ public class DancingMadIntegrated : IDisposable
         {
             return P4Guide__p4DangerRecords.Where(r => r.Shape == shape && r.CapturedAt >= minCapturedAt && now - r.CapturedAt <= lookbackMs).OrderByDescending(r => r.CapturedAt).Take(count).OrderBy(r => r.CapturedAt).ToList();
         }
-    }
-
-    private float P4Guide_FindSafeNorthSouthClock(Vector3 newTwelveDirection)
-    {
-        var dangers = P4Guide_GetP4RecentDangers(P4Guide_P4DangerShape.Rect, 2, P4Guide_P4BRectLookbackMs);
-        var candidates = new[]
-        {
-            0.0f,
-            6.0f
-        };
-        var safe = candidates.Where(clock => P4Guide_IsPointSafeForDangers(P4Guide_P4ClockPoint(newTwelveDirection, clock, 3.0f), dangers) && P4Guide_IsPointSafeForDangers(P4Guide_P4ClockPoint(newTwelveDirection, clock, 6.0f), dangers) && P4Guide_IsPointSafeForDangers(P4Guide_P4ClockPoint(newTwelveDirection, clock, 8.0f), dangers)).ToList();
-        if (safe.Count <= 0)
-        {
-            if (P4Guide__acc != null)
-                P4Guide_DebugEcho(P4Guide__acc, $"P4B SAFE fallback rects={dangers.Count} safe={string.Join(",", safe.Select(c => c.ToString("F1", CultureInfo.InvariantCulture)))}");
-            return 0.0f;
-        }
-
-        return safe[0];
     }
 
     private Dictionary<float, float> P4Guide_FindSafeHalfClockByQuadrant(Vector3 newTwelveDirection, long minCapturedAt)
@@ -11791,9 +11682,9 @@ public class DancingMadIntegrated : IDisposable
         }
     }
 
-    private void P4Guide_DrawStaticCircle(ScriptAccessory accessory, string name, Vector3 position, float radius, int duration, Vector4? color = null)
+    private void P4Guide_DrawStaticCircle(ScriptAccessory accessory, string name, Vector3 position, float radius, int duration, Vector4? color = null, int delay = 0)
     {
-        var dp = DrawTools.Create(accessory, name: name, position: position, scale: new Vector2(radius), color: color ?? accessory.Data.DefaultSafeColor, duration: duration, scaleMode: ScaleMode.None);
+        var dp = DrawTools.Create(accessory, name: name, position: position, scale: new Vector2(radius), color: color ?? accessory.Data.DefaultSafeColor, duration: duration, delay: delay, scaleMode: ScaleMode.None);
         DrawTools.Send(accessory, DrawModeEnum.Default, DrawTypeEnum.Circle, dp);
     }
 
@@ -11801,6 +11692,207 @@ public class DancingMadIntegrated : IDisposable
     {
         var dp = DrawTools.Create(accessory, name: name, owner: P4Guide_GetMyId(accessory), targetPosition: targetPosition, scale: new Vector2(0.5f), scaleMode: ScaleMode.YByDistance, color: color ?? P4Guide_GuideColor.V4, delay: delay, duration: duration);
         DrawTools.Send(accessory, DrawModeEnum.Imgui, DrawTypeEnum.Displacement, dp);
+    }
+
+    private void P4Guide_RecordXmlPetrifyTruth(int param, uint targetId)
+    {
+        // 对应 XML 的 1A:808 / NPC 目标 / 46[12]，不使用 11 秒窗口限制。
+        if ((targetId & 0xF0000000) != 0x40000000 || (param != 1121 && param != 1122))
+            return;
+        lock (P4Guide__p4Lock)
+            P4Guide__p4XmlPetrifyTrueEye = param == 1122;
+    }
+
+    private void P4Guide_RecordXmlPetrifyStatus(int partyIndex, int durationMs)
+    {
+        var round = Math.Round(durationMs / 1000.0) switch { 60 => 0, 69 => 1, _ => -1 };
+        if (round < 0 || partyIndex < 0 || partyIndex >= 8)
+            return;
+        lock (P4Guide__p4Lock)
+            P4Guide__p4XmlPetrifyStates[round, partyIndex] = P4Guide__p4XmlPetrifyTrueEye ? 1 : 2;
+    }
+
+    [ScriptMethod(name: "P4指路 · 石化眼XML释放阶段", eventType: EventTypeEnum.StatusAdd, eventCondition: ["StatusID:regex:^(5464|454|1382)$"], suppress: 1000, userControl: false)]
+    public void P4Guide_XmlPetrifyReleasePhase(Event @event, ScriptAccessory accessory)
+    {
+        using var eventScope = ScriptRuntime.Enter(accessory);
+        if (P4Guide__phase != P4Guide_Phase.P4)
+            return;
+        var generation = P4Guide__generation;
+        // XML 的 P42 初始化在这些状态出现后延迟 1000ms 执行。
+        ScriptRuntime.Schedule(accessory, 1000, () =>
+        {
+            lock (P4Guide__p4Lock)
+            {
+                if (generation == P4Guide__generation && P4Guide__phase == P4Guide_Phase.P4 && P4Guide__p4XmlPetrifyPhase == 41)
+                    P4Guide__p4XmlPetrifyPhase = 42;
+            }
+        });
+    }
+
+    [ScriptMethod(name: "P4 石化眼 (XML站位与就近指路)", eventType: EventTypeEnum.StartCasting, eventCondition: ["ActionId:regex:^(47775|47777|47768|47774|47781)$"])]
+    public void P4Guide_XmlPetrifyStartCasting(Event @event, ScriptAccessory accessory)
+    {
+        using var eventScope = ScriptRuntime.Enter(accessory);
+        if (P4Guide__phase != P4Guide_Phase.P4 || !P4Guide_TryGetActionId(@event, out var actionId))
+            return;
+        if (actionId == 47781) // BAA5：与 XML 一样进入 P43，不再响应石化眼的冰雷触发。
+        {
+            lock (P4Guide__p4Lock)
+                P4Guide__p4XmlPetrifyPhase = 43;
+            return;
+        }
+
+        var round = actionId == 47775 || actionId == 47777 ? 0 : 1;
+        var northAngle = Math.PI;
+        if (round == 0)
+        {
+            // XML 107 使用读条包中的坐标；可达鸭将其提供为 EffectPosition。
+            var position = @event.Has("EffectPosition") ? @event.EffectPosition : @event.SourcePosition;
+            if (!P4Guide_IsLikelyArenaPosition(position))
+                position = @event.SourcePosition;
+            if (!P4Guide_TryGetXmlPetrifyNorth(position, @event.SourceRotation, out northAngle))
+                return;
+        }
+
+        var myIndex = P4Guide_GetMyIndex(accessory);
+        if (myIndex < 0 || myIndex >= 8)
+            return;
+        bool marked;
+        bool face;
+        int generation;
+        lock (P4Guide__p4Lock)
+        {
+            if (P4Guide__p4XmlPetrifyPhase != 42 || P4Guide__p4XmlPetrifyDrawn[round])
+                return;
+            P4Guide__p4XmlPetrifyDrawn[round] = true;
+            generation = P4Guide__generation;
+            marked = P4Guide__p4XmlPetrifyStates[round, myIndex] != 0;
+            face = Enumerable.Range(0, 8).Any(i => P4Guide__p4XmlPetrifyStates[round, i] == 2);
+        }
+
+        P4Guide_DrawXmlPetrify(accessory, generation, round, marked, face, northAngle);
+    }
+
+    private static bool P4Guide_TryGetXmlPetrifyNorth(Vector3 position, double rotation, out double northAngle)
+    {
+        var dx = 100.0 - position.X;
+        var dz = 100.0 - position.Z;
+        northAngle = Math.PI;
+        // ProjectHeight(x,y,h,100,100) > 10：只取外侧雷，边界不加容差。
+        if (Math.Abs(dx * Math.Cos(rotation) - dz * Math.Sin(rotation)) <= 10.0)
+            return false;
+        var x = position.X - 100.0 + 20.0 * Math.Sin(rotation);
+        var z = position.Z - 100.0 + 20.0 * Math.Cos(rotation);
+        var direction = (Math.Atan2(x, z) / Math.PI + 1.0) * 2.0 - 0.5;
+        direction = ((direction + 0.5) % 4.0 + 4.0) % 4.0 - 0.5;
+        var outerDirection = (int)Math.Round(direction);
+        // DirN4 以西北/西南/东南/东北为 0/1/2/3，+2 后仍为斜向，不能按 Dir4 计算。
+        northAngle = -Math.PI + ((outerDirection + 2.5) % 4.0) * Math.PI / 2.0;
+        return true;
+    }
+
+    private static Vector3[] P4Guide_GetXmlPetrifyPoints(int round, bool face, double northAngle)
+    {
+        var eyeX = face ? 4.0 : 1.0;
+        var eyeZ = face ? (round == 0 ? 1.0 : 0.0) : 8.0;
+        var crowdZ = face ? 8.0 : 4.0;
+        var sin = Math.Sin(northAngle);
+        var cos = Math.Cos(northAngle);
+        // PictoACT 的 CartesianCoord.RotateTo：平面 (x,y) 对应可达鸭的 (X,Z)。
+        Vector3 Transform(double x, double z) => new((float)(100.0 - x * cos - z * sin), 0.1f, (float)(100.0 + x * sin - z * cos));
+        return new[] { Transform(-eyeX, eyeZ), Transform(eyeX, eyeZ), Transform(0.0, crowdZ) };
+    }
+
+    private static float P4Guide_XmlPetrifyDistanceSquared(Vector3 player, Vector3 eye)
+    {
+        return (player.X - eye.X) * (player.X - eye.X) + (player.Z - eye.Z) * (player.Z - eye.Z);
+    }
+
+    private static bool P4Guide_XmlPetrifyFirstTakesLeft(int firstIndex, Vector3 first, int secondIndex, Vector3 second, Vector3 left, Vector3 right)
+    {
+        var firstLeft = P4Guide_XmlPetrifyDistanceSquared(first, left);
+        var firstRight = P4Guide_XmlPetrifyDistanceSquared(first, right);
+        var secondLeft = P4Guide_XmlPetrifyDistanceSquared(second, left);
+        var secondRight = P4Guide_XmlPetrifyDistanceSquared(second, right);
+        var firstPriority = firstIndex is 2 or 3 or 7; // H1、H2、D4
+        var secondPriority = secondIndex is 2 or 3 or 7;
+        var firstNearest = Math.Min(firstLeft, firstRight);
+        var secondNearest = Math.Min(secondLeft, secondRight);
+        // 一人属于优先组时由该人先选；同组则最近距离较小者先选，完全等距按队伍索引。
+        var firstChooses = firstPriority != secondPriority ? firstPriority : firstNearest < secondNearest || (firstNearest == secondNearest && firstIndex < secondIndex);
+        // 一次算出整对分配：先选者去较近眼位（等距选左），另一人必定去剩下的眼位。
+        return firstChooses ? firstLeft <= firstRight : secondLeft > secondRight;
+    }
+
+    private bool P4Guide_TryGetXmlPetrifyTarget(ScriptAccessory accessory, int round, int myIndex, Vector3 left, Vector3 right, out Vector3 target)
+    {
+        target = default;
+        var firstIndex = -1;
+        var secondIndex = -1;
+        lock (P4Guide__p4Lock)
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                if (P4Guide__p4XmlPetrifyStates[round, i] == 0)
+                    continue;
+                if (firstIndex < 0)
+                    firstIndex = i;
+                else if (secondIndex < 0)
+                    secondIndex = i;
+                else
+                    return false;
+            }
+        }
+
+        if (secondIndex < 0 || (myIndex != firstIndex && myIndex != secondIndex) || secondIndex >= accessory.Data.PartyList.Count)
+            return false;
+        var first = accessory.Data.Objects.SearchById(accessory.Data.PartyList[firstIndex]);
+        var second = accessory.Data.Objects.SearchById(accessory.Data.PartyList[secondIndex]);
+        if (first == null || !first.IsValid() || second == null || !second.IsValid())
+            return false;
+        var firstTakesLeft = P4Guide_XmlPetrifyFirstTakesLeft(firstIndex, first.Position, secondIndex, second.Position, left, right);
+        target = (myIndex == firstIndex ? firstTakesLeft : !firstTakesLeft) ? left : right;
+        return true;
+    }
+
+    private void P4Guide_DrawXmlPetrify(ScriptAccessory accessory, int generation, int round, bool marked, bool face, double northAngle)
+    {
+        var points = P4Guide_GetXmlPetrifyPoints(round, face, northAngle);
+        var delay = round == 0 ? 0 : 4000;
+        var duration = round == 0 ? 6000 : 7800;
+        var prefix = $"{P4Guide_DrawPrefix}_PetrifyXml_R{round + 1}";
+        var highlight = new Vector4(1, 1, 2, 5);
+        var other = new Vector4(3, 0.6f, 0.4f, 2);
+        P4Guide_DrawStaticCircle(accessory, $"{prefix}_Left", points[0], 1.0f, duration, marked ? highlight : other, delay);
+        P4Guide_DrawStaticCircle(accessory, $"{prefix}_Right", points[1], 1.0f, duration, marked ? highlight : other, delay);
+        P4Guide_DrawStaticCircle(accessory, $"{prefix}_Crowd", points[2], 1.5f, duration, marked ? other : highlight, delay);
+        if (!marked)
+        {
+            P4Guide_DrawGuide(accessory, $"{prefix}_Guide", points[2], duration, delay);
+            return;
+        }
+
+        var myId = P4Guide_GetMyId(accessory);
+        var myIndex = P4Guide_GetMyIndex(accessory);
+        var ready = P4Guide_TryGetXmlPetrifyTarget(accessory, round, myIndex, points[0], points[1], out var target);
+        var dp = DrawTools.Create(accessory, name: $"{prefix}_Guide", owner: myId, targetPosition: target, scale: ready ? new Vector2(0.5f) : Vector2.Zero, scaleMode: ScaleMode.YByDistance, color: P4Guide_GuideColor.V4, delay: delay, duration: duration);
+        // 两人的位置一起参与分配；仅保留本人的一条箭头，左右眼圈都保留。
+        DrawTools.Send(accessory, DrawModeEnum.Imgui, DrawTypeEnum.Displacement, dp, current =>
+        {
+            if (generation != P4Guide__generation || P4Guide__phase != P4Guide_Phase.P4)
+                return;
+            if (P4Guide_TryGetXmlPetrifyTarget(accessory, round, myIndex, points[0], points[1], out var currentTarget))
+            {
+                current.TargetPosition = currentTarget;
+                current.Scale = new Vector2(0.5f);
+            }
+            else
+            {
+                // 未收齐两人或任一实体不可用时暂不显示方向，避免退回各自就近而撞位。
+                current.Scale = Vector2.Zero;
+            }
+        });
     }
 
     [ScriptMethod(name: "P4指路 · P4开始", eventType: EventTypeEnum.StartCasting, eventCondition: ["ActionId:49884"], userControl: false)]
@@ -11821,6 +11913,8 @@ public class DancingMadIntegrated : IDisposable
             return;
         if (!int.TryParse(@event["Param"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var param))
             return;
+        if (P4Guide_TryGetTargetId(@event, out var truthTargetId))
+            P4Guide_RecordXmlPetrifyTruth(param, truthTargetId);
         if (!P4Guide_TryGetTargetDataId(@event, accessory, out var targetDataId))
             return;
         var now = P4Guide_NowMs();
@@ -11884,6 +11978,8 @@ public class DancingMadIntegrated : IDisposable
             return;
         var now = P4Guide_NowMs();
         var hasDuration = P4Guide_TryGetDurationMs(@event, out var durationMs);
+        if (rawStatusId == 5543 && hasDuration)
+            P4Guide_RecordXmlPetrifyStatus(partyIndex, durationMs);
         var assigned = false;
         var assignedState = P4Guide_P4StateUnknown;
         var xParam = 0;
@@ -12780,7 +12876,6 @@ public class DancingMadIntegrated : IDisposable
     private const float P4Guide_P4RectDangerLength = 40.0f;
     private const float P4Guide_P4FanDangerRadius = 40.0f;
     private const float P4Guide_P4FanDangerRadian = MathF.PI / 2.0f;
-    private const int P4Guide_P4BRectLookbackMs = 7000;
     private const int P4Guide_P4DFanLookbackMs = 10000;
 #region P5 绘制与指路
     public enum P5Draw_FireSafeStrategy
