@@ -16,13 +16,13 @@
   {
     "Name": "龙诗P2 陨石落点",
     "Guid": "a3128a0e-14aa-4128-ac2e-61a5ed2b365b",
-    "Version": "0.0.1.8",
+    "Version": "0.0.1.9",
     "Author": "MewDust",
     "Repo": "https://github.com/MewDust/MeowKdy",
-    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/4ca63d9b4e47a9adc4700a25efd9e2323ac855e1/MewDust/DragonsongP2Meteors.cs",
+    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/ba3667f67eee09a6b20b2b717857afa6776ebdc9/MewDust/DragonsongP2Meteors.cs",
     "Note": "",
-    "UpdateInfo": "清空脚本说明，机制逻辑保持0.0.1.7。",
-    "UpdateTime": "2026-12-09T18:11:41Z",
+    "UpdateInfo": "移除本人和另一名点名者基础跑速设置，内部均固定为6米/秒。",
+    "UpdateTime": "2026-12-09T18:31:46Z",
     "TerritoryIds": [
       968,
       1112,
