@@ -1,0 +1,1356 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Numerics;
+using System.Reflection;
+using Dalamud.Game.Command;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Ipc;
+using Dalamud.Plugin.Services;
+using KodakkuAssist.Module.Draw;
+using KodakkuAssist.Module.GameEvent;
+using KodakkuAssist.Script;
+
+namespace MewDust.Dragonsong;
+
+[ScriptType(name: "龙诗P2 陨石落点", territorys: [968, 1112, 179],
+    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.1.2", author: "MewDust",
+    note: "圣杖二运陨石，共5种角度：120°、150°、180°、210°、240°。默认仅显示本人；可选启用PR GreenMove自动移动（默认关闭）。测试限忆罪宫(1112)、绝龙诗(968/地图758)和区域179/地图28或758：/Mewys 120（或其余4种角度），自动画模拟冰火区和双方七点；/Mewys off取消。IPC：MewDust.DSR.Mewys，字符串参数120或off。开发版待回放验证。",
+    updateInfo: "复核绿玩移动每段的冰火圈与场地边界，危险路线不提交并回退。")]
+public class DragonsongP2Meteors : IDisposable
+{
+    private const string Prefix = "DSR_P2_Meteor_";
+    private const string ManualPrefix = "DSR_P2_Mewys_";
+    private const string GreenMovePrefix = "PromeRotation.GreenMove.";
+    private const int ManualLifetime = 7200000;
+    // Draw API requires a positive lifetime. Own seventh 25577 removes the
+    // completed meteor route; round reset / unload removes remaining drawings.
+    private const int RouteLifetime = int.MaxValue;
+    private const string MewysHelp = "仅限忆罪宫（1112）、绝龙诗（968/地图758）或区域179/地图28、758。角度：120、150、180、210、240。/Mewys 120绘图；/Mewys move 120测试PR绿玩移动；/Mewys stop停止测试移动；/Mewys off清图并停止测试移动。";
+    private static readonly Vector3 TestOffset = new(300, -54.97f, -500);
+    private ICommandManager commands;
+    private IClientState clientState;
+    private IFramework movementFramework;
+    private CommandInfo commandInfo;
+    private ICallGateProvider<string, object> testIpc;
+    private bool ownsTestIpc;
+    private bool disposed;
+    private const uint FireObject = 0x1EB686, IceObject = 0x1EB682;
+    private readonly object gate = new();
+    private readonly HashSet<ulong> prey = new();
+    private readonly bool[] towerSlots = new bool[16];
+    private readonly Vector3[] towerPositions = new Vector3[16];
+    private readonly Dictionary<ulong, Vector3> actualStartTowers = new();
+    private readonly HashSet<ulong> drops = new();
+    private readonly HashSet<ulong> own25577Sources = new();
+    private readonly Dictionary<ulong, int> completed = new();
+    private ScriptAccessory accessory;
+    private long generation;
+    private bool active, planned, pending;
+    private bool own29564Received;
+    private bool xmlCadenceMovementActive;
+    private int own25577Count;
+    private Plan[] plans;
+    private ulong[] runnerIds = Array.Empty<ulong>();
+    private Vector3[] secondTowerTargets = Array.Empty<Vector3>();
+    private Hazard[] routeHazards = Array.Empty<Hazard>();
+    private object greenMoveToPointSub, greenMoveClearQueueSub, greenMoveStopSub;
+    private MethodInfo greenMoveToPointInvoke, greenMoveClearQueueInvoke, greenMoveStopInvoke;
+    private object greenMoveAppendPointSub;
+    private MethodInfo greenMoveAppendPointInvoke;
+    private bool greenMoveActive, warnedGreenMove, greenMoveAborted, greenMoveTestActive;
+    private long greenMoveTestGeneration;
+    private ulong greenMoveOwner;
+    private uint greenMoveTerritory, greenMoveMap;
+    private long nextMovementCheck;
+
+    private float EffectiveGreenMoveTolerance => float.IsFinite(GreenMoveTolerance)
+        && GreenMoveTolerance > 0f ? GreenMoveTolerance : 0.1f;
+
+    [UserSetting("显示两名点名者的落点（关闭则仅本人）")]
+    public bool ShowBoth { get; set; } = false;
+
+    [UserSetting("启用PR GreenMove自动移动")]
+    public bool EnableGreenMove { get; set; } = false;
+
+    [UserSetting("PR移动判定距离")]
+    public float GreenMoveTolerance { get; set; } = 0.1f;
+
+    [UserSetting("PR移动速度倍率")]
+    public float GreenMoveSpeedMultiplier { get; set; } = 1.0f;
+
+    [UserSetting("本人基础跑速米/秒（普通移动默认6）")]
+    public float PlanningSpeed { get; set; } = 6f;
+
+    [UserSetting("另一名点名者基础跑速米/秒")]
+    public float PartnerPlanningSpeed { get; set; } = 6f;
+
+    [UserSetting("PR移动忽略Y轴")]
+    public bool GreenMoveIgnoreY { get; set; } = true;
+
+    [UserSetting("PR移动前清空队列")]
+    public bool GreenMoveClearQueueBeforeMove { get; set; } = true;
+
+    [UserSetting("PR移动最大读条等待ms")]
+    public int GreenMoveMaxCastWaitMs { get; set; } = 2500;
+
+    [UserSetting("PR移动等待队列读条/滑步")]
+    public bool GreenMoveWaitForQueuedCast { get; set; } = true;
+
+    public void Init(ScriptAccessory a)
+    {
+        lock (gate) { accessory = a; disposed = false; Reset(a); a.Method.RemoveDraw("^" + ManualPrefix); RegisterTestInputs(a); }
+    }
+
+    private void Reset(ScriptAccessory a)
+    {
+        generation++;
+        greenMoveTestGeneration++;
+        if (greenMoveActive) GreenMoveStopAndClear(a);
+        greenMoveTestActive = false;
+        greenMoveAborted = false;
+        if (!greenMoveActive) warnedGreenMove = false;
+        active = planned = pending = own29564Received = xmlCadenceMovementActive = false;
+        prey.Clear(); Array.Clear(towerSlots); Array.Clear(towerPositions); actualStartTowers.Clear(); drops.Clear(); own25577Sources.Clear(); own25577Count = 0; completed.Clear(); plans = null; runnerIds = Array.Empty<ulong>(); secondTowerTargets = Array.Empty<Vector3>(); routeHazards = Array.Empty<Hazard>();
+        a.Method.RemoveDraw("^" + Prefix);
+        a.Method.RemoveDraw("^" + ManualPrefix + "MoveTest_");
+    }
+
+    [ScriptMethod(name: "圣杖开始/重置", eventType: EventTypeEnum.StartCasting,
+        eventCondition: ["ActionId:25569"], userControl: false)]
+    public void Begin(Event e, ScriptAccessory a)
+    {
+        lock (gate) { Reset(a); active = true; }
+    }
+
+    // The script API has no slash-command registration helper. Resolve the host's
+    // existing Dalamud services; never create a second command manager or plugin.
+    private void RegisterTestInputs(ScriptAccessory a)
+    {
+        UnregisterTestInputs();
+        try
+        {
+            var service = typeof(ScriptAccessory).Assembly.GetType("KodakkuAssist.Data.Service");
+            commands = service?.GetProperty("Commands", BindingFlags.Static | BindingFlags.Public)?.GetValue(null) as ICommandManager;
+            clientState = service?.GetProperty("ClientState", BindingFlags.Static | BindingFlags.Public)?.GetValue(null) as IClientState;
+            if (clientState != null) clientState.TerritoryChanged += OnTestTerritoryChanged;
+            movementFramework = service?.GetProperty("Framework", BindingFlags.Static | BindingFlags.Public)?.GetValue(null) as IFramework;
+            if (movementFramework != null) movementFramework.Update += CheckGreenMoveOwner;
+            commandInfo = new CommandInfo((command, args) => RunMewys(args))
+            {
+                HelpMessage = MewysHelp,
+                ShowInHelp = true,
+            };
+            if (commands == null || !commands.AddHandler("/Mewys", commandInfo))
+            {
+                commandInfo = null;
+                a.Log.Error("/Mewys注册失败，命令可能已被占用。仍可用 /e Mewys 120 测试。");
+            }
+            var plugin = service?.GetProperty("PluginInterface", BindingFlags.Static | BindingFlags.Public)?.GetValue(null) as IDalamudPluginInterface;
+            if (plugin != null)
+            {
+                testIpc = plugin.GetIpcProvider<string, object>("MewDust.DSR.Mewys");
+                testIpc.RegisterAction(RunMewys);
+                ownsTestIpc = true;
+            }
+        }
+        catch (Exception ex) { a.Log.Error("Mewys测试入口注册失败：" + ex.Message); }
+    }
+
+    private void UnregisterTestInputs()
+    {
+        if (commandInfo != null && commands != null
+            && commands.Commands.TryGetValue("/Mewys", out var current) && ReferenceEquals(current, commandInfo))
+            commands.RemoveHandler("/Mewys");
+        commandInfo = null;
+        commands = null;
+        if (clientState != null) clientState.TerritoryChanged -= OnTestTerritoryChanged;
+        clientState = null;
+        if (movementFramework != null) movementFramework.Update -= CheckGreenMoveOwner;
+        movementFramework = null;
+        if (ownsTestIpc) testIpc?.UnregisterAction();
+        ownsTestIpc = false;
+        testIpc = null;
+    }
+
+    public static bool IsMewysTerritory(uint territory) => territory is 968 or 1112 or 179;
+
+    public static bool IsMewysLocation(uint territory, uint map) =>
+        territory == 1112 || territory == 968 && map == 758 || territory == 179 && (map == 28 || map == 758);
+
+    public static Vector3 MewysSceneOffset(uint territory, uint map = 0) => territory == 1112 && map != 758
+        ? TestOffset
+        : Vector3.Zero;
+
+    private void OnTestTerritoryChanged(uint territory)
+    {
+        lock (gate)
+        {
+            if (greenMoveTestActive && accessory != null) StopMewysGreenMove(accessory);
+            if (accessory != null && greenMoveActive)
+            {
+                greenMoveAborted = true;
+                GreenMoveStopAndClear(accessory);
+            }
+            // Even another allowed scene has different coordinates. Never carry
+            // an old test route into it.
+            accessory?.Method.RemoveDraw("^" + ManualPrefix);
+        }
+    }
+
+    private void CheckGreenMoveOwner(IFramework framework)
+    {
+        lock (gate)
+        {
+            if (!greenMoveActive || accessory == null) return;
+            long now = Environment.TickCount64;
+            if (now < nextMovementCheck) return;
+            nextMovementCheck = now + 100;
+            var player = accessory.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == greenMoveOwner);
+            bool sceneChanged = clientState != null
+                && (clientState.TerritoryType != greenMoveTerritory || clientState.MapId != greenMoveMap);
+            if (!disposed && EnableGreenMove && !greenMoveAborted && !sceneChanged
+                && accessory.Data.Me == greenMoveOwner && player != null && !player.IsDead) return;
+            greenMoveAborted = true;
+            if (greenMoveTestActive) StopMewysGreenMove(accessory);
+            else GreenMoveStopAndClear(accessory);
+        }
+    }
+
+    [ScriptMethod(name: "本地测试 /e Mewys 角度", eventType: EventTypeEnum.Chat,
+        eventCondition: ["Type:Echo"], userControl: false)]
+    public void MewysEcho(Event e, ScriptAccessory a)
+    {
+        string text = (e["Message"] ?? string.Empty).Trim().TrimStart('/');
+        var parts = text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || !parts[0].Equals("Mewys", StringComparison.OrdinalIgnoreCase)) return;
+        RunMewys(string.Join(" ", parts.Skip(1)));
+    }
+
+    public static bool TryParseMewys(string input, out int degrees, out bool off)
+    {
+        degrees = 0;
+        string arg = (input ?? string.Empty).Trim();
+        off = arg.Equals("off", StringComparison.OrdinalIgnoreCase);
+        if (off) return true;
+        if (!int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out degrees)) return false;
+        return degrees is 120 or 150 or 180 or 210 or 240;
+    }
+
+    private void RunMewys(string input)
+    {
+        lock (gate)
+        {
+            if (disposed || accessory == null) return;
+            var args = (input ?? string.Empty).Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            if (args.Length == 1 && args[0].Equals("stop", StringComparison.OrdinalIgnoreCase))
+            {
+                StopMewysGreenMove(accessory);
+                return;
+            }
+            bool moveTest = args.Length > 0 && args[0].Equals("move", StringComparison.OrdinalIgnoreCase);
+            if (moveTest) input = args.Length == 2 ? args[1] : string.Empty;
+            if (!TryParseMewys(input, out int degrees, out bool off))
+            {
+                accessory.Log.Error(MewysHelp);
+                return;
+            }
+            if (off && !moveTest)
+            {
+                accessory.Method.RemoveDraw("^" + ManualPrefix);
+                if (greenMoveTestActive) StopMewysGreenMove(accessory);
+                return;
+            }
+            if (off) { accessory.Log.Error(MewysHelp); return; }
+            if (!IsMewysLocation(clientState?.TerritoryType ?? 0, clientState?.MapId ?? 0))
+            {
+                accessory.Log.Error("Mewys测试仅限忆罪宫（1112）、绝龙诗（968/地图758）或区域179/地图28、758。");
+                return;
+            }
+            if (moveTest)
+            {
+                StartMewysGreenMoveTest(accessory, degrees);
+                return;
+            }
+            if (greenMoveTestActive) StopMewysGreenMove(accessory);
+            accessory.Method.RemoveDraw("^" + ManualPrefix);
+            DrawManualMewys(accessory, degrees);
+        }
+    }
+
+    private void StartMewysGreenMoveTest(ScriptAccessory a, int degrees)
+    {
+        if (!EnableGreenMove)
+        {
+            a.Log.Error("PR绿玩移动测试未启动：请先启用“启用PR GreenMove自动移动”。");
+            return;
+        }
+        if (greenMoveTestActive) StopMewysGreenMove(a);
+        if (active || planned || greenMoveActive)
+        {
+            a.Log.Error("PR绿玩移动测试未启动：当前已有陨石移动任务，请先完成或停止当前任务。");
+            return;
+        }
+
+        ulong me = a.Data.Me;
+        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == me);
+        if (player == null)
+        {
+            a.Log.Error("PR绿玩移动测试未启动：无法读取当前玩家坐标。");
+            return;
+        }
+
+        accessory.Method.RemoveDraw("^" + ManualPrefix);
+        var offset = MewysSceneOffset(clientState?.TerritoryType ?? 0, clientState?.MapId ?? 0);
+        var local = player.Position - offset;
+        if (player.IsDead || !Safe(local, CreateTestHazards()))
+        {
+            a.Log.Error("PR绿玩移动测试未启动：请存活并站在模拟场地的冰火外侧安全走廊。");
+            return;
+        }
+        float startAngle = Angle(local);
+        var firstTower = Point(18f, startAngle);
+        var secondTower = Point(18f, startAngle + degrees * MathF.PI / 180f);
+        var hazards = CreateTestHazards();
+            if (!TryPlanPairForConfiguredSpeeds(new[] { firstTower, secondTower }, hazards, out var pair, degrees, 0))
+        {
+            a.Log.Error("PR绿玩移动测试未启动：模拟塔位无法规划。");
+            return;
+        }
+
+        var firstTarget = pair[0].Points[0] + offset;
+        if (!SegmentSafe(player.Position, firstTarget, hazards.Select(h => h with { Center = h.Center + offset }).ToArray()))
+        {
+            a.Log.Error("PR绿玩移动测试未启动：当前站位到起点没有安全路径。");
+            return;
+        }
+
+        for (int i = 0; i < hazards.Length; i++)
+        {
+            var dp = a.Data.GetDefaultDrawProperties();
+            dp.Name = $"{ManualPrefix}MoveTest_Hazard_{i}";
+            dp.Position = hazards[i].Center + offset;
+            dp.Scale = new Vector2(hazards[i].Radius);
+            dp.Color = i % 2 == 0 ? new Vector4(0.25f, 0.55f, 1, 0.35f) : new Vector4(1, 0.25f, 0.1f, 0.35f);
+            dp.DestoryAt = ManualLifetime;
+            a.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Circle, dp);
+        }
+        for (int runner = 0; runner < pair.Length; runner++)
+            Draw(a, 0, pair[runner], runner, hazards, ManualPrefix + $"MoveTest_Runner{runner}_", ManualLifetime, true, offset);
+
+        // Test movement has a separate token; Begin/Reset/stop invalidates every pending check.
+        greenMoveTestActive = true;
+        long token = ++greenMoveTestGeneration;
+        greenMoveAborted = false;
+        warnedGreenMove = false;
+        greenMoveAborted = false;
+        if (!GreenMoveToPoint(firstTarget, a, GreenMoveClearQueueBeforeMove))
+        {
+            StopMewysGreenMove(a);
+            return;
+        }
+        a.Method.RunDelayed(100, () => PollMewysGreenMove(a, pair[0], hazards, offset, me, token, 0, 0));
+        a.Method.SendChat($"/e PR测试移动已启动：青色{degrees}°七点路线，另一侧{360 - degrees}°；/Mewys stop可立即停止。");
+    }
+
+    private void PollMewysGreenMove(ScriptAccessory a, Plan plan, Hazard[] hazards, Vector3 offset,
+        ulong playerId, long token, int targetIndex, int checks)
+    {
+        lock (gate)
+        {
+            if (disposed || !greenMoveTestActive || token != greenMoveTestGeneration) return;
+            var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == playerId);
+            if (!EnableGreenMove || greenMoveAborted || a.Data.Me != playerId || player == null || player.IsDead
+                || !IsMewysLocation(clientState?.TerritoryType ?? 0, clientState?.MapId ?? 0))
+            {
+                StopMewysGreenMove(a);
+                return;
+            }
+            var destination = plan.Points[targetIndex] + offset;
+            float arrivalDistance = GreenMoveIgnoreY ? Distance(player.Position, destination) : Vector3.Distance(player.Position, destination);
+            if (arrivalDistance > EffectiveGreenMoveTolerance)
+            {
+                if (checks >= 100)
+                {
+                    a.Method.SendChat("/e PR测试移动到点超时，已停止并清队列。");
+                    StopMewysGreenMove(a);
+                }
+                else a.Method.RunDelayed(100, () => PollMewysGreenMove(a, plan, hazards, offset, playerId, token, targetIndex, checks + 1));
+                return;
+            }
+            if (targetIndex == 6)
+            {
+                StopMewysGreenMove(a, removeDraw: false);
+                a.Method.SendChat("/e PR七点测试移动完成；/Mewys off清图。");
+                return;
+            }
+            if (!GreenMoveAlongPlannedLeg(a, plan, targetIndex, targetIndex + 1, hazards, offset))
+            {
+                a.Method.SendChat("/e PR测试折线提交失败，已停止并清队列。");
+                StopMewysGreenMove(a);
+                return;
+            }
+            // Simulate one drop interval, then wait for arrival before advancing.
+            a.Method.RunDelayed(1450, () => PollMewysGreenMove(a, plan, hazards, offset, playerId, token, targetIndex + 1, 0));
+        }
+    }
+
+    private void StopMewysGreenMove(ScriptAccessory a, bool removeDraw = true)
+    {
+        if (!greenMoveTestActive) return;
+        greenMoveTestGeneration++;
+        if (greenMoveTestActive) GreenMoveStopAndClear(a, force: true);
+        greenMoveTestActive = false;
+        if (removeDraw) a.Method.RemoveDraw("^" + ManualPrefix + "MoveTest_");
+    }
+
+    // Fixed arena coordinates permit inspection without a party, prey or combat.
+    // N is the first tower; the second is the requested clockwise angle away.
+    public static Hazard[] CreateTestHazards() => Enumerable.Range(0, 8)
+        .Select(i => new Hazard(Point(i % 2 == 0 ? 11.5f : 13.2f, i * MathF.PI / 4), 7f)).ToArray();
+
+    private void DrawManualMewys(ScriptAccessory a, int degrees)
+    {
+        var hazards = CreateTestHazards();
+        var sceneOffset = MewysSceneOffset(clientState?.TerritoryType ?? 0, clientState?.MapId ?? 0);
+        var towers = new[] { Point(18f, 0), Point(18f, degrees * MathF.PI / 180) };
+        if (!TryPlanPairForConfiguredSpeeds(towers, hazards, out var pair, degrees, 0))
+        {
+            a.Log.Error("Mewys测试规划失败。");
+            return;
+        }
+        for (int i = 0; i < hazards.Length; i++)
+        {
+            var dp = a.Data.GetDefaultDrawProperties();
+            dp.Name = $"{ManualPrefix}Hazard_{i}";
+            dp.Position = hazards[i].Center + sceneOffset;
+            dp.Scale = new Vector2(hazards[i].Radius);
+            dp.Color = i % 2 == 0 ? new Vector4(0.25f, 0.55f, 1, 0.35f) : new Vector4(1, 0.25f, 0.1f, 0.35f);
+            dp.DestoryAt = ManualLifetime;
+            a.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Circle, dp);
+        }
+        for (int runner = 0; runner < 2; runner++)
+        {
+            var tower = a.Data.GetDefaultDrawProperties();
+            tower.Name = $"{ManualPrefix}Tower_{runner}";
+            tower.Position = towers[runner] + sceneOffset;
+            tower.Scale = new Vector2(3f);
+            tower.InnerScale = new Vector2(2.9f);
+            tower.Radian = MathF.Tau;
+            tower.Color = runner == 0 ? new Vector4(0, 1, 1, 0.6f) : new Vector4(1, 0.65f, 0, 0.6f);
+            tower.DestoryAt = ManualLifetime;
+            a.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Donut, tower);
+            // Reuse production drawing and pair planning; force both test runners visible.
+            Draw(a, 0, pair[runner], runner, hazards, ManualPrefix + $"Runner{runner}_", ManualLifetime, true, sceneOffset);
+        }
+        a.Log.Debug($"Mewys：青色{degrees}°，橙色{360 - degrees}°，模拟冰火区8个、塔圈2个、陨石点14个；/Mewys off取消。");
+    }
+
+    // 猎物562不依赖实例头标偏移。参考P2文件中的-45是相对首个头标，不能直接当绝对ID。
+    [ScriptMethod(name: "陨石点名采集", eventType: EventTypeEnum.StatusAdd,
+        eventCondition: ["StatusID:562"], userControl: false)]
+    public void OnPrey(Event e, ScriptAccessory a)
+    {
+        lock (gate)
+        {
+            if (!active || planned || !a.Data.PartyList.Any(id => id == e.TargetId)) return;
+            prey.Add(e.TargetId);
+        }
+    }
+
+    [ScriptMethod(name: "第一轮塔位置采集", eventType: EventTypeEnum.StartCasting,
+        eventCondition: ["ActionId:29564"], userControl: false)]
+    public void OnTower(Event e, ScriptAccessory a)
+    {
+        lock (gate)
+        {
+            if (!active || planned) return;
+            int slot = TowerSlot(e.SourcePosition);
+            if (slot < 0) return;
+            towerSlots[slot] = true;
+            towerPositions[slot] = e.SourcePosition;
+        }
+    }
+
+    [ScriptMethod(name: "陨石起跑塔预定位", eventType: EventTypeEnum.StartCasting,
+        eventCondition: ["ActionId:25576"], userControl: false)]
+    public void PrepareOpening(Event e, ScriptAccessory a)
+    {
+        lock (gate)
+        {
+            if (!active) return;
+            var g = generation;
+            // 七秒冰火结算后玩家进入塔；在约十二秒首颗快照之前预画塔内首颗目标。
+            a.Method.RunDelayed(10000, () => CaptureOpening(a, g, 0));
+        }
+    }
+
+    private void CaptureOpening(ScriptAccessory a, long g, int retry)
+    {
+        lock (gate)
+        {
+            if (g != generation || !active || planned) return;
+            bool ready = prey.Count == 2 && towerSlots.Count(x => x) == 8;
+            var captured = new Dictionary<ulong, Vector3>();
+            if (ready)
+            {
+                var objects = a.Data.Objects.ToArray();
+                foreach (var id in prey)
+                {
+                    var player = objects.FirstOrDefault(o => o != null && o.GameObjectId == id);
+                    if (player == null) { ready = false; break; }
+                    var nearby = Enumerable.Range(0, 12).Where(i => towerSlots[i]
+                        && Distance(player.Position, towerPositions[i]) <= 3f).ToArray();
+                    if (nearby.Length != 1) { ready = false; break; }
+                    captured[id] = towerPositions[nearby[0]];
+                }
+                ready &= captured.Count == 2 && captured.Values.Distinct().Count() == 2;
+            }
+            if (ready)
+            {
+                actualStartTowers.Clear();
+                foreach (var item in captured) actualStartTowers[item.Key] = item.Value;
+                Build(a, g);
+            }
+            if (!planned && retry < 4)
+                a.Method.RunDelayed(200, () => CaptureOpening(a, g, retry + 1));
+        }
+    }
+
+    [ScriptMethod(name: "锁定两名陨石玩家实际起跑塔", eventType: EventTypeEnum.ActionEffect,
+        eventCondition: ["ActionId:29564"], userControl: false)]
+    public void OnTowerResolved(Event e, ScriptAccessory a)
+    {
+        lock (gate)
+        {
+            if (!active || !prey.Contains(e.TargetId)) return;
+            if (e.TargetId == a.Data.Me)
+            {
+                own29564Received = true;
+                TryStartProductionGreenMove(a);
+            }
+            if (planned) return;
+            int slot = TowerSlot(e.SourcePosition);
+            if (slot < 0 || !towerSlots[slot])
+            {
+                a.Log.Error("陨石路线等待：踩塔结算位置未匹配到本轮已记录的塔位。");
+                return;
+            }
+            actualStartTowers[e.TargetId] = towerPositions[slot];
+            if (prey.Count != 2 || actualStartTowers.Count != 2 || pending) return;
+            pending = true;
+            // 捕获实际踩下的塔，支持队员主动调整塔位；不把推荐分配当作实际站位。
+            var g = generation;
+            a.Method.RunDelayed(100, () => Build(a, g));
+        }
+    }
+
+    private void Build(ScriptAccessory a, long g)
+    {
+        lock (gate)
+        {
+            if (g != generation || !active || planned) return;
+            var ids = prey.OrderBy(id => a.Data.PartyList.FindIndex(p => p == id)).ToArray();
+            var objects = a.Data.Objects.ToArray();
+            var players = ids.Select(id => objects.FirstOrDefault(o => o != null && o.GameObjectId == id)).ToArray();
+            var fire = objects.Where(o => o != null && o.DataId == FireObject).Select(o => o.Position).ToArray();
+            var ice = objects.Where(o => o != null && o.DataId == IceObject).Select(o => o.Position).ToArray();
+            if (players.Any(p => p == null) || fire.Length != 4 || ice.Length != 4)
+            {
+                a.Log.Error($"陨石路线未绘制：需要2名玩家、4火区、4冰区，当前火{fire.Length}/冰{ice.Length}。");
+                return;
+            }
+            var hazards = fire.Concat(ice).Select(p => new Hazard(p, 7f)).ToArray();
+            var startTowers = ids.Select(id => actualStartTowers[id]).ToArray();
+            int ownRunner = Array.IndexOf(ids, a.Data.Me);
+            if (!TryPlanPairForConfiguredSpeeds(startTowers, hazards, out var pair, null, ownRunner))
+            {
+                a.Log.Error("陨石路线未绘制：无法建立本轮双人塔位路线，请检查塔位/点名是否完整。");
+                return;
+            }
+            plans = pair;
+            runnerIds = ids;
+            routeHazards = hazards;
+            var partyIndices = ids.Select(id => a.Data.PartyList.FindIndex(member => member == id)).ToArray();
+            if (partyIndices.Any(index => index < 0)
+                || !TryGetKarlinMeteorTeam(partyIndices[0], partyIndices[1], out var karlinTeam))
+            {
+                secondTowerTargets = Array.Empty<Vector3>();
+                a.Log.Error("Karlin陨石分组未覆盖当前两名点名者，PR将不自动移动去第二轮塔；点位仍保留，请手动踩塔。");
+            }
+            else
+            {
+                secondTowerTargets =
+                [
+                    Point(18f, MathF.Tau * Array.IndexOf(karlinTeam, partyIndices[1]) / 8f),
+                    Point(18f, MathF.Tau * Array.IndexOf(karlinTeam, partyIndices[0]) / 8f),
+                ];
+            }
+            planned = true;
+            for (int runner = 0; runner < 2; runner++)
+            {
+                var id = ids[runner];
+                completed[id] = 0;
+                Draw(a, id, pair[runner], runner, hazards);
+                a.Log.Debug($"陨石玩家{id:X}：塔间顺时针{pair[runner].Degrees:F0}°，实际放石范围{Wrap(Angle(pair[runner].Points[6]) - Angle(pair[runner].Points[0])) * 180 / MathF.PI:F1}°，7点，路径长{pair[runner].Length:F1}米。");
+            }
+            var allPoints = pair.SelectMany(p => p.Points).ToArray();
+            bool closeComets = Enumerable.Range(0, allPoints.Length).Any(i =>
+                Enumerable.Range(0, i).Any(j => Distance(allPoints[i], allPoints[j]) < MeteorMinimumSeparation));
+            float ownSpeed = NormalizePlanningSpeed(PlanningSpeed);
+            if (EnableGreenMove && float.IsFinite(GreenMoveSpeedMultiplier) && GreenMoveSpeedMultiplier > 0)
+                ownSpeed *= Math.Clamp(GreenMoveSpeedMultiplier, 0.5f, 1.5f);
+            float partnerSpeed = NormalizePlanningSpeed(PartnerPlanningSpeed);
+            int speedOwner = ownRunner == 1 ? 1 : 0;
+            bool cadenceUnsafe = !CadenceFits(pair[0], speedOwner == 0 ? ownSpeed : partnerSpeed)
+                || !CadenceFits(pair[1], speedOwner == 1 ? ownSpeed : partnerSpeed);
+            bool hazardOverlap = pair.SelectMany(p => p.Points).Any(p => !Safe(p, hazards));
+            if (closeComets || cadenceUnsafe || hazardOverlap)
+                a.Log.Error($"陨石路线已绘制为最佳参考点；本轮存在{(closeComets ? "陨石间距不足5.35米 " : "")}{(cadenceUnsafe ? "按设定移速无法在1.5秒内走完至少一段 " : "")}{(hazardOverlap ? "落点进入冰火区 " : "")}，请优先按现场安全调整。");
+            // Route generation may precede the tower hit. The player's own 29564
+            // ActionEffect is the explicit execution gate for PR movement.
+            TryStartProductionGreenMove(a);
+        }
+    }
+
+    private void TryStartProductionGreenMove(ScriptAccessory a)
+    {
+        if (!EnableGreenMove || !own29564Received || !planned || greenMoveActive || greenMoveAborted) return;
+        int runner = Array.IndexOf(runnerIds, a.Data.Me);
+        if (runner < 0 || runner >= plans.Length) return;
+        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == a.Data.Me);
+        if (player == null || player.IsDead || !SegmentSafe(player.Position, plans[runner].Points[0], routeHazards))
+        {
+            greenMoveAborted = true;
+            a.Method.SendChat("/e 本人29564已结算，但至首颗陨石没有可用安全起步段；保留指路，请手动移动。");
+            return;
+        }
+        GreenMoveToPoint(plans[runner].Points[0], a, clearQueue: GreenMoveClearQueueBeforeMove);
+        if (Math.Abs(plans[runner].Degrees - 120f) < 0.1f)
+        {
+            xmlCadenceMovementActive = true;
+            ScheduleXmlCadenceLeg(a, runner, 0, generation, (int)(MeteorIntervalSeconds * 1000));
+        }
+    }
+
+    private void ScheduleXmlCadenceLeg(ScriptAccessory a, int runner, int leg, long plannedGeneration, int delayMs)
+    {
+        a.Method.RunDelayed(Math.Max(1, delayMs), () =>
+        {
+            lock (gate)
+            {
+                if (disposed || !planned || !xmlCadenceMovementActive || plannedGeneration != generation
+                    || runner < 0 || runner >= plans.Length || leg >= 6) return;
+                if (!GreenMoveAlongPlannedLeg(a, plans[runner], leg, leg + 1))
+                {
+                    xmlCadenceMovementActive = false;
+                    greenMoveAborted = true;
+                    GreenMoveStopAndClear(a);
+                    a.Method.SendChat("/e XML陨石时序的安全移动段不可用，PR停止；请手动处理。");
+                    return;
+                }
+                ScheduleXmlCadenceLeg(a, runner, leg + 1, plannedGeneration,
+                    (int)(MeteorIntervalSeconds * 1000));
+            }
+        });
+    }
+
+    private void Draw(ScriptAccessory a, ulong id, Plan plan, int runner, Hazard[] hazards,
+        string namePrefix = null, int lifetime = RouteLifetime, bool preview = false, Vector3 offset = default)
+    {
+        string drawPrefix = namePrefix ?? $"{Prefix}{id:X}_";
+        for (int i = 0; i < 7; i++)
+        {
+            var dp = a.Data.GetDefaultDrawProperties();
+            dp.Name = $"{drawPrefix}{i}";
+            dp.Position = plan.Points[i] + offset;
+            dp.Scale = new Vector2(0.55f);
+            dp.Color = Safe(plan.Points[i], hazards)
+                ? (runner == 0 ? new Vector4(0, 1, 1, 0.85f) : new Vector4(1, 0.65f, 0, 0.85f))
+                : a.Data.DefaultDangerColor;
+            dp.DestoryAt = lifetime;
+            // 仅切换可见性，主视角变化时不重新采样或计算路线。
+            a.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Circle, dp,
+                p => p.Scale = preview || ShowBoth || a.Data.Me == id ? new Vector2(0.55f) : Vector2.Zero);
+        }
+        if (!preview)
+        {
+            var initial = a.Data.GetDefaultDrawProperties();
+            initial.Name = drawPrefix + "InitialGuide";
+            initial.Owner = a.Data.Me;
+            initial.TargetPosition = plan.Points[0] + offset;
+            initial.Scale = new Vector2(1.1f, 12f);
+            initial.ScaleMode = ScaleMode.YByDistance;
+            initial.Color = a.Data.DefaultSafeColor;
+            initial.DestoryAt = lifetime;
+            a.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Displacement, initial, p =>
+            {
+                lock (gate)
+                {
+                    p.Owner = a.Data.Me;
+                    int next = completed.TryGetValue(id, out int count) ? Math.Min(count, 6) : 0;
+                    p.TargetPosition = plan.Points[next] + offset;
+                    p.Scale = a.Data.Me == id ? new Vector2(1.1f, 12f) : Vector2.Zero;
+                }
+            });
+        }
+        // 用安全走廊细线显示弯曲方向，不能把相邻陨石点直接连弦。
+        for (int leg = 1; leg < 7; leg++)
+        {
+            for (int j = plan.PointIndices[leg - 1]; j < plan.PointIndices[leg]; )
+            {
+                int next = Math.Min(j + 4, plan.PointIndices[leg]);
+                if (!SegmentSafe(plan.Path[j], plan.Path[next], hazards)) next = j + 1;
+                if (!SegmentSafe(plan.Path[j], plan.Path[next], hazards)) { j = next; continue; }
+                var dp = a.Data.GetDefaultDrawProperties();
+                dp.Name = $"{drawPrefix}Leg{leg}_{j}";
+                dp.Position = plan.Path[j] + offset; dp.TargetPosition = plan.Path[next] + offset;
+                dp.Scale = new Vector2(0.3f); dp.ScaleMode = ScaleMode.YByDistance;
+                dp.Color = runner == 0 ? new Vector4(0, 1, 1, 0.45f) : new Vector4(1, 0.65f, 0, 0.45f);
+                dp.DestoryAt = lifetime;
+                a.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Line, dp,
+                    p => p.Scale = preview || ShowBoth || a.Data.Me == id ? new Vector2(0.3f) : Vector2.Zero);
+                j = next;
+            }
+        }
+    }
+
+    [ScriptMethod(name: "陨石落地推进指路与移动", eventType: EventTypeEnum.ActionEffect,
+        eventCondition: ["ActionId:25577"], userControl: false)]
+    public void OnDrop(Event e, ScriptAccessory a)
+    {
+        lock (gate)
+        {
+            if (!planned || e.SourceId == 0) return;
+            // ActionEffect is emitted once per damaged target. Count this local
+            // runner's seven hits independently of the shared comet-source
+            // progress, which is deduplicated separately below.
+            if (e.TargetId == a.Data.Me && runnerIds.Contains(e.TargetId)
+                && own25577Count < 7 && own25577Sources.Add(e.SourceId))
+            {
+                own25577Count++;
+                completed[a.Data.Me] = Math.Min(own25577Count, 7);
+                if (own25577Count == 7) FinishOwnMeteorRun(a);
+                else if (!xmlCadenceMovementActive && own25577Count < 7 && EnableGreenMove && own29564Received && !greenMoveAborted)
+                {
+                    int ownRunner = Array.IndexOf(runnerIds, a.Data.Me);
+                    if (ownRunner >= 0 && !GreenMoveAlongPlannedLeg(a, plans[ownRunner], own25577Count - 1, own25577Count))
+                    {
+                        greenMoveAborted = true;
+                        GreenMoveStopAndClear(a);
+                        a.Method.SendChat("/e 本人陨石命中后安全折线路径提交失败，PR停止；请手动处理。");
+                    }
+                }
+            }
+            if (drops.Contains(e.SourceId)) return;
+            // 每颗陨石是独立实体；一次AOE会对多人发事件，按来源实体去重，不按受伤者计数。
+            var ids = completed.Keys.Where(id => completed[id] < 7).ToArray();
+            if (ids.Length == 0) return;
+            var selected = ids.OrderBy(id => Distance(e.SourcePosition, plans[Array.IndexOf(runnerIds, id)].Points[completed[id]])).First();
+            var runner = Array.IndexOf(runnerIds, selected);
+            drops.Add(e.SourceId);
+            if (Distance(e.SourcePosition, plans[runner].Points[completed[selected]]) > 4f)
+            {
+                // A partner's uncertain progress never controls local PR or
+                // local drawing lifetime. Own target hits are counted above.
+                return;
+            }
+            // Keep all seven reference points and their path visible. Only the
+            // live guide target / PR progress advances after a confirmed drop.
+            completed[selected]++;
+            // The local seventh 25577, handled above, owns local route cleanup.
+        }
+    }
+
+    // Queue the same hazard-checked bend used by the visible route. One IPC target
+    // is placed at most every six degrees; shorter segments are used near hazards.
+    private bool GreenMoveAlongPlannedLeg(ScriptAccessory a, Plan plan, int fromMeteor, int toMeteor,
+        Hazard[] hazards = null, Vector3 offset = default)
+    {
+        var obstacles = hazards ?? routeHazards;
+        if (!TryBuildMovementWaypoints(plan, fromMeteor, toMeteor, obstacles, out var waypoints)
+            || waypoints.Length == 0) return false;
+        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == a.Data.Me);
+        if (player == null || player.IsDead) return false;
+        bool firstWaypoint = true;
+        foreach (var waypoint in waypoints)
+        {
+            if (!GreenMoveToPoint(waypoint + offset, a, clearQueue: false,
+                    waitForQueuedCast: firstWaypoint && GreenMoveWaitForQueuedCast)) return false;
+            firstWaypoint = false;
+        }
+        return true;
+    }
+
+    private static bool TryBuildMovementWaypoints(Plan plan, int fromMeteor, int toMeteor,
+        Hazard[] hazards, out Vector3[] waypoints)
+    {
+        waypoints = Array.Empty<Vector3>();
+        if (fromMeteor < 0 || toMeteor >= 7 || fromMeteor >= toMeteor
+            || plan.PointIndices == null || plan.PointIndices.Length != 7
+            || plan.Path == null || plan.Path.Length == 0 || hazards == null || hazards.Length != 8)
+            return false;
+
+        int cursor = plan.PointIndices[fromMeteor];
+        int end = plan.PointIndices[toMeteor];
+        if (cursor < 0 || end >= plan.Path.Length || end < cursor) return false;
+        var targets = new List<Vector3>();
+        while (cursor < end)
+        {
+            int next = Math.Min(cursor + 12, end);
+            while (next > cursor + 1 && !SegmentSafe(plan.Path[cursor], plan.Path[next], hazards))
+                next--;
+            if (next <= cursor || !SegmentSafe(plan.Path[cursor], plan.Path[next], hazards))
+                return false;
+            targets.Add(plan.Path[next]);
+            cursor = next;
+        }
+        waypoints = targets.ToArray();
+        return true;
+    }
+
+    // Karlin's P2 script assigns second towers by the other meteor runner's
+    // index in p2StoneTeam, whose members encode the ordered eight tower slots.
+    public static bool TryGetKarlinMeteorTeam(int first, int second, out int[] team)
+    {
+        if (first > second) (first, second) = (second, first);
+        team = (first, second) switch
+        {
+            (0, 3) => [0, 4, 5, 1, 3, 7, 6, 2],
+            (4, 7) => [4, 0, 5, 1, 7, 3, 6, 2],
+            (0, 1) => [0, 4, 7, 3, 1, 5, 6, 2],
+            (4, 5) => [4, 0, 7, 3, 5, 1, 6, 2],
+            (0, 2) => [0, 4, 7, 3, 2, 6, 5, 1],
+            (4, 6) => [4, 0, 7, 3, 6, 2, 5, 1],
+            (1, 3) => [3, 7, 4, 0, 1, 5, 6, 2],
+            (5, 7) => [7, 3, 4, 0, 5, 1, 6, 2],
+            (2, 3) => [4, 0, 3, 7, 5, 1, 2, 6],
+            (6, 7) => [4, 0, 7, 3, 5, 1, 6, 2],
+            (1, 2) => [2, 6, 7, 3, 1, 5, 4, 0],
+            (5, 6) => [6, 2, 7, 3, 5, 1, 4, 0],
+            _ => Array.Empty<int>(),
+        };
+        return team.Length == 8;
+    }
+
+    private static Hazard[] CurrentHazards(ScriptAccessory a) => a.Data.Objects
+        .Where(o => o != null && o.DataId is FireObject or IceObject)
+        .Select(o => new Hazard(o.Position, 7f))
+        .ToArray();
+
+    private static void DrawSecondTower(ScriptAccessory a, ulong owner, Vector3 target)
+    {
+        var dp = a.Data.GetDefaultDrawProperties();
+        dp.Name = $"{Prefix}SecondTower_{owner:X}";
+        dp.Position = target;
+        dp.Scale = new Vector2(3f);
+        dp.Color = a.Data.DefaultSafeColor;
+        dp.DestoryAt = RouteLifetime;
+        a.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Circle, dp);
+    }
+
+    private void FinishOwnMeteorRun(ScriptAccessory a)
+    {
+        ulong me = a.Data.Me;
+        a.Method.RemoveDraw($"^{Prefix}{me:X}_");
+        int runner = Array.IndexOf(runnerIds, me);
+        if (!EnableGreenMove || !own29564Received || greenMoveAborted) return;
+        if (runner < 0 || runner >= secondTowerTargets.Length)
+        {
+            greenMoveAborted = true;
+            a.Method.SendChat("/e 本人七次25577已结算，但Karlin第二轮塔分组缺失；请按场上塔位手动移动。");
+            GreenMoveStopAndClear(a);
+            return;
+        }
+
+        var target = secondTowerTargets[runner];
+        DrawSecondTower(a, me, target);
+        var hazards = CurrentHazards(a);
+        if (!TryBuildSafeRoute(plans[runner].Points[6], target, hazards, out var route))
+        {
+            greenMoveAborted = true;
+            a.Method.SendChat("/e 本人七次25577已结算，但当前冰火区下无安全的第二轮塔路线；请按塔圈手动移动。");
+            GreenMoveStopAndClear(a);
+            return;
+        }
+
+        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == me);
+        if (player == null || player.IsDead || route.Length == 0 || !SegmentSafe(player.Position, route[0], hazards))
+        {
+            greenMoveAborted = true;
+            a.Method.SendChat("/e 本人七次25577已结算，但实际站位至第二轮塔首段不安全；请按塔圈手动移动。");
+            GreenMoveStopAndClear(a);
+            return;
+        }
+
+        foreach (var waypoint in route)
+            if (!GreenMoveToPoint(waypoint, a, clearQueue: false))
+            {
+                greenMoveAborted = true;
+                GreenMoveStopAndClear(a);
+                return;
+            }
+    }
+
+    private static bool TryBuildSafeRoute(Vector3 start, Vector3 destination, Hazard[] hazards, out Vector3[] route)
+    {
+        route = Array.Empty<Vector3>();
+        // P2's ice/fire object set may despawn between the seventh comet and the
+        // tower movement. Use only hazards still present in the live object table.
+        if (hazards == null || hazards.Length > 8 || !Safe(start, hazards) || !Safe(destination, hazards)) return false;
+
+        var nodes = new List<Vector3> { start, destination };
+        float[] radii = [19.0f, 19.8f, 20.35f, 20.58f];
+        for (int radiusIndex = 0; radiusIndex < radii.Length; radiusIndex++)
+            for (int step = 0; step < 72; step++)
+            {
+                var candidate = Point(radii[radiusIndex], step * MathF.Tau / 72f);
+                if (Safe(candidate, hazards)) nodes.Add(candidate);
+            }
+
+        int count = nodes.Count;
+        var costs = Enumerable.Repeat(float.PositiveInfinity, count).ToArray();
+        var previous = Enumerable.Repeat(-1, count).ToArray();
+        var visited = new bool[count];
+        costs[0] = 0;
+        for (int iteration = 0; iteration < count; iteration++)
+        {
+            int current = -1;
+            for (int i = 0; i < count; i++)
+                if (!visited[i] && (current < 0 || costs[i] < costs[current])) current = i;
+            if (current < 0 || float.IsPositiveInfinity(costs[current])) break;
+            if (current == 1) break;
+            visited[current] = true;
+            for (int next = 1; next < count; next++)
+            {
+                if (visited[next] || next == current) continue;
+                float distance = Distance(nodes[current], nodes[next]);
+                if (distance > 3.25f || costs[current] + distance >= costs[next]) continue;
+                if (!SegmentSafe(nodes[current], nodes[next], hazards)) continue;
+                costs[next] = costs[current] + distance;
+                previous[next] = current;
+            }
+        }
+        if (previous[1] < 0) return false;
+        var reversed = new List<Vector3>();
+        for (int node = 1; node != 0; node = previous[node])
+        {
+            if (node < 0 || previous[node] < 0) return false;
+            reversed.Add(nodes[node]);
+        }
+        reversed.Reverse();
+        route = reversed.ToArray();
+        return route.Length > 0 && Vector3.Distance(route[^1], destination) < 0.001f;
+    }
+
+    private bool GreenMoveToPoint(Vector3 target, ScriptAccessory a, bool clearQueue, bool? waitForQueuedCast = null)
+    {
+        if (!EnableGreenMove || greenMoveAborted || disposed) return false;
+        if (!float.IsFinite(target.X) || !float.IsFinite(target.Y) || !float.IsFinite(target.Z)) return false;
+        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == a.Data.Me);
+        if (player == null || player.IsDead) return false;
+        if (greenMoveActive && greenMoveOwner != a.Data.Me) return false;
+        try
+        {
+            // MoveToPoint REPLACES PR's route. AppendPoint preserves every bend
+            // already submitted, even when the preceding leg is still running.
+            string operation = clearQueue ? "MoveToPoint" : "AppendPoint";
+            if (clearQueue) GreenMoveClearQueue();
+            greenMoveOwner = a.Data.Me;
+            greenMoveTerritory = clientState?.TerritoryType ?? 0;
+            greenMoveMap = clientState?.MapId ?? 0;
+            greenMoveActive = true; // Failed IPC may have partially accepted input.
+            GreenMoveInvoke6(
+                operation,
+                ref (clearQueue ? ref greenMoveToPointSub : ref greenMoveAppendPointSub),
+                ref (clearQueue ? ref greenMoveToPointInvoke : ref greenMoveAppendPointInvoke),
+                target,
+                EffectiveGreenMoveTolerance,
+                float.IsFinite(GreenMoveSpeedMultiplier) && GreenMoveSpeedMultiplier > 0f ? GreenMoveSpeedMultiplier : 1f,
+                GreenMoveIgnoreY,
+                Math.Max(0, GreenMoveMaxCastWaitMs),
+                waitForQueuedCast ?? GreenMoveWaitForQueuedCast);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            greenMoveAborted = true;
+            WarnGreenMoveFailure(a, ex);
+            GreenMoveStopAndClear(a, force: true);
+            return false;
+        }
+    }
+
+    private void GreenMoveClearQueue()
+    {
+        GreenMoveInvokeAction0("ClearQueue", ref greenMoveClearQueueSub, ref greenMoveClearQueueInvoke);
+    }
+
+    private void GreenMoveStopAndClear(ScriptAccessory a, bool force = false)
+    {
+        if (!greenMoveActive && !force) return;
+        // ClearQueue keeps the current point running. Always attempt Stop even
+        // if clearing throws; keep ownership on failure so the watchdog retries.
+        try { GreenMoveClearQueue(); }
+        catch (Exception ex) { WarnGreenMoveFailure(a, ex); }
+        try
+        {
+            GreenMoveInvokeAction0("Stop", ref greenMoveStopSub, ref greenMoveStopInvoke);
+            greenMoveActive = false;
+            greenMoveOwner = 0;
+        }
+        catch (Exception ex) { WarnGreenMoveFailure(a, ex); }
+    }
+
+    private void WarnGreenMoveFailure(ScriptAccessory a, Exception ex)
+    {
+        if (warnedGreenMove) return;
+        warnedGreenMove = true;
+        a.Method.SendChat("/e PR GreenMove IPC调用失败，请确认PromeRotation已加载且GreenMove IPC已注册。");
+        a.Log.Error("PromeRotation GreenMove调用失败：" + ex.Message);
+    }
+
+    private static void GreenMoveInvoke6<T1>(
+        string name, ref object subscriber, ref MethodInfo invoke,
+        T1 target, float tolerance, float speed, bool ignoreY,
+        int maxCastWaitMs, bool waitForQueuedCast)
+    {
+        if (subscriber == null || invoke == null)
+        {
+            subscriber = CreateGreenMoveSubscriber<T1, float, float, bool, int, bool, object>(GreenMovePrefix + name);
+            invoke = subscriber.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
+                .FirstOrDefault(m => m.Name == "InvokeAction" && m.GetParameters().Length == 6)
+                ?? throw new MissingMethodException($"{name} missing InvokeAction.");
+        }
+        try { invoke.Invoke(subscriber, new object[] { target, tolerance, speed, ignoreY, maxCastWaitMs, waitForQueuedCast }); }
+        catch (TargetInvocationException ex) when (ex.InnerException != null) { throw ex.InnerException; }
+    }
+
+    private static void GreenMoveInvokeAction0(string name, ref object subscriber, ref MethodInfo invoke)
+    {
+        if (subscriber == null || invoke == null)
+        {
+            subscriber = CreateGreenMoveSubscriber<object>(GreenMovePrefix + name);
+            invoke = subscriber.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
+                .FirstOrDefault(m => m.Name == "InvokeAction" && m.GetParameters().Length == 0)
+                ?? throw new MissingMethodException($"{name} missing InvokeAction.");
+        }
+        try { invoke.Invoke(subscriber, Array.Empty<object>()); }
+        catch (TargetInvocationException ex) when (ex.InnerException != null) { throw ex.InnerException; }
+    }
+
+    private static object CreateGreenMoveSubscriber<TRet>(string name)
+    {
+        var plugin = GetKodakkuPluginInterface();
+        var method = plugin.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
+            .FirstOrDefault(m => m.Name == "GetIpcSubscriber" && m.IsGenericMethodDefinition && m.GetGenericArguments().Length == 1)
+            ?? throw new MissingMethodException("GetIpcSubscriber<TRet> not found.");
+        return method.MakeGenericMethod(typeof(TRet)).Invoke(plugin, new object[] { name })
+            ?? throw new InvalidOperationException($"{name} subscriber is null.");
+    }
+
+    private static object CreateGreenMoveSubscriber<T1, T2, T3, T4, T5, T6, TRet>(string name)
+    {
+        var plugin = GetKodakkuPluginInterface();
+        var method = plugin.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
+            .FirstOrDefault(m => m.Name == "GetIpcSubscriber" && m.IsGenericMethodDefinition && m.GetGenericArguments().Length == 7)
+            ?? throw new MissingMethodException("GetIpcSubscriber<T1,T2,T3,T4,T5,T6,TRet> not found.");
+        return method.MakeGenericMethod(typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6), typeof(TRet))
+                .Invoke(plugin, new object[] { name })
+            ?? throw new InvalidOperationException($"{name} subscriber is null.");
+    }
+
+    private static object GetKodakkuPluginInterface()
+    {
+        var service = typeof(ScriptAccessory).Assembly.GetType("KodakkuAssist.Data.Service")
+            ?? throw new TypeLoadException("KodakkuAssist.Data.Service not found.");
+        var property = service.GetProperty("PluginInterface", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+            ?? throw new MissingMemberException("KodakkuAssist.Data.Service.PluginInterface not found.");
+        return property.GetValue(null) ?? throw new InvalidOperationException("KodakkuAssist PluginInterface is null.");
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            disposed = true;
+            UnregisterTestInputs();
+            if (accessory != null) { Reset(accessory); accessory.Method.RemoveDraw("^" + ManualPrefix); }
+            accessory = null;
+        }
+    }
+
+    public readonly record struct Hazard(Vector3 Center, float Radius);
+    public sealed record Plan(Vector3[] Points, float Degrees, float Length, Vector3[] Path, int[] PointIndices);
+    private const float Margin = 0.35f, Boundary = 20.65f;
+    private static float Distance(Vector3 a, Vector3 b) => Vector2.Distance(new(a.X, a.Z), new(b.X, b.Z));
+    private const float MeteorIntervalSeconds = 1.432f;
+    private const float MeteorMinimumSeparation = 5.35f;
+    private const float MovementBudgetRatio = 0.82f;
+    private static bool CadenceFits(Plan plan, float speed)
+    {
+        float maxDistance = NormalizePlanningSpeed(speed) * MeteorIntervalSeconds * MovementBudgetRatio;
+        for (int i = 1; i < 7; i++)
+        {
+            float straight = Distance(plan.Points[i - 1], plan.Points[i]);
+            if (straight < MeteorMinimumSeparation || straight > maxDistance) return false;
+            float routeLength = 0;
+            for (int j = plan.PointIndices[i - 1] + 1; j <= plan.PointIndices[i]; j++)
+                routeLength += Distance(plan.Path[j - 1], plan.Path[j]);
+            if (routeLength > maxDistance) return false;
+        }
+        return true;
+    }
+    private static float NormalizePlanningSpeed(float speed) => float.IsFinite(speed) ? Math.Clamp(speed, 3f, 12f) : 6f;
+    private static float TargetMeteorStep(float degrees, float maxStep)
+    {
+        float preferred = degrees switch
+        {
+            <= 120 => 5.6f,
+            <= 150 => 6.0f,
+            <= 180 => 6.3f,
+            <= 210 => 6.6f,
+            _ => 6.9f,
+        };
+        return Math.Clamp(Math.Min(preferred, maxStep), MeteorMinimumSeparation + 0.05f, 8.5f);
+    }
+    private bool TryPlanPairForConfiguredSpeeds(Vector3[] towers, Hazard[] hazards, out Plan[] plans,
+        int? angle, int ownRunner)
+    {
+        float ownSpeed = NormalizePlanningSpeed(PlanningSpeed);
+        if (EnableGreenMove && float.IsFinite(GreenMoveSpeedMultiplier) && GreenMoveSpeedMultiplier > 0)
+            ownSpeed *= Math.Clamp(GreenMoveSpeedMultiplier, 0.5f, 1.5f);
+        float partnerSpeed = NormalizePlanningSpeed(PartnerPlanningSpeed);
+        bool planned = TryPlanPair(towers, hazards, out plans, angle,
+            ownRunner == 1 ? partnerSpeed : ownSpeed,
+            ownRunner == 1 ? ownSpeed : partnerSpeed);
+        if (!planned || plans.Length != 2) return planned;
+        var optimizedPair = (Plan[])plans.Clone();
+        float clockwise0 = Wrap(Angle(towers[1]) - Angle(towers[0])) * 180f / MathF.PI;
+        float clockwise1 = Wrap(Angle(towers[0]) - Angle(towers[1])) * 180f / MathF.PI;
+        int band0 = angle ?? new[] { 120, 150, 180, 210, 240 }.OrderBy(d => MathF.Abs(d - clockwise0)).First();
+        int band1 = angle.HasValue ? 360 - angle.Value
+            : new[] { 120, 150, 180, 210, 240 }.OrderBy(d => MathF.Abs(d - clockwise1)).First();
+        if (band0 == 120)
+            plans[0] = BuildXml120Plan(towers[0], towers[1], hazards, ownRunner == 1 ? partnerSpeed : ownSpeed);
+        if (band1 == 120)
+            plans[1] = BuildXml120Plan(towers[1], towers[0], hazards, ownRunner == 1 ? ownSpeed : partnerSpeed);
+        if (plans.Any(p => p == null) || !PairPlanSafe(plans, hazards)
+            || !CadenceFits(plans[0], ownRunner == 1 ? partnerSpeed : ownSpeed)
+            || !CadenceFits(plans[1], ownRunner == 1 ? ownSpeed : partnerSpeed))
+            plans = optimizedPair;
+        return true;
+    }
+
+    private static bool PairPlanSafe(Plan[] pair, Hazard[] hazards)
+    {
+        var points = pair.SelectMany(p => p.Points).ToArray();
+        for (int i = 0; i < points.Length; i++)
+        {
+            if (!Safe(points[i], hazards)) return false;
+            for (int j = 0; j < i; j++)
+                if (Distance(points[i], points[j]) < MeteorMinimumSeparation) return false;
+        }
+        foreach (var plan in pair)
+        {
+            for (int i = 0; i < plan.Path.Length; i++)
+            {
+                if (!Safe(plan.Path[i], hazards)) return false;
+                if (i > 0 && !SegmentSafe(plan.Path[i - 1], plan.Path[i], hazards)) return false;
+            }
+        }
+        return true;
+    }
+
+    private static readonly Vector2[] Xml120Waypoints =
+    [
+        new(6.17f, -16.77f), new(12.69f, -15.72f), new(17.06f, -10.79f),
+        new(18.51f, -4.30f), new(20.08f, 2.13f), new(16.21f, 7.47f), new(14.69f, 13.89f),
+    ];
+
+    private static bool TryBuildXml120Plans(Vector3[] towers, Hazard[] hazards,
+        float firstSpeed, float secondSpeed, out Plan[] plans)
+    {
+        plans = Array.Empty<Plan>();
+        if (towers == null || towers.Length != 2 || hazards == null || hazards.Length != 8) return false;
+        var first = BuildXml120Plan(towers[0], towers[1], hazards, firstSpeed);
+        var second = BuildXml120Plan(towers[1], towers[0], hazards, secondSpeed);
+        if (first == null || second == null) return false;
+        plans = [first, second];
+        return true;
+    }
+
+    private static Plan BuildXml120Plan(Vector3 ownTower, Vector3 otherTower, Hazard[] hazards, float speed)
+    {
+        // XML uses a four-way Dir4 rotation, not a free rotation that follows
+        // the tower's 30-degree sub-slot. Quantize north/east/south/west exactly.
+        int dir4 = ((int)MathF.Round(Angle(ownTower) / (MathF.PI / 2)) % 4 + 4) % 4;
+        float offset = dir4 * MathF.PI / 2;
+        var points = Xml120Waypoints.Select(p => new Vector3(
+            100 + p.X * MathF.Cos(offset) - p.Y * MathF.Sin(offset),
+            ownTower.Y,
+            100 + p.X * MathF.Sin(offset) + p.Y * MathF.Cos(offset))).ToArray();
+        var path = new List<Vector3>();
+        var indices = new int[7];
+        float length = 0;
+        for (int i = 0; i < points.Length; i++)
+        {
+            if (i > 0)
+            {
+                float distance = Distance(points[i - 1], points[i]);
+                if (distance < MeteorMinimumSeparation) return null;
+                length += distance;
+            }
+            indices[i] = path.Count;
+            path.Add(points[i]);
+        }
+        return new Plan(points, 120, length, path.ToArray(), indices);
+    }
+    private static float Angle(Vector3 p) => MathF.Atan2(p.X - 100, 100 - p.Z);
+    private static float Wrap(float a) => (a % MathF.Tau + MathF.Tau) % MathF.Tau;
+    private static Vector3 Point(float r, float angle) => new(100 + r * MathF.Sin(angle), 0, 100 - r * MathF.Cos(angle));
+    private static bool Safe(Vector3 p, Hazard[] hazards) => Distance(p, new(100, 0, 100)) <= Boundary && hazards.All(h => Distance(p, h.Center) >= h.Radius + Margin);
+    private static bool SegmentSafe(Vector3 a, Vector3 b, Hazard[] hazards)
+    {
+        // The playable P2 arena is a convex circle. Both endpoints inside the
+        // conservative boundary means every point along the straight movement
+        // command remains inside as well.
+        if (Distance(a, new(100, 0, 100)) > Boundary || Distance(b, new(100, 0, 100)) > Boundary)
+            return false;
+        var v = new Vector2(b.X - a.X, b.Z - a.Z);
+        foreach (var h in hazards)
+        {
+            var c = new Vector2(h.Center.X - a.X, h.Center.Z - a.Z);
+            var t = v.LengthSquared() < 1e-8f ? 0 : Math.Clamp(Vector2.Dot(c, v) / v.LengthSquared(), 0, 1);
+            if ((c - t * v).Length() < h.Radius + Margin) return false;
+        }
+        return true;
+    }
+
+    private static int TowerSlot(Vector3 p)
+    {
+        float angle = Wrap(Angle(p));
+        if (Distance(p, new(100, 0, 100)) > 7)
+            return ((int)MathF.Round(angle / (MathF.PI / 6)) + 1) % 12;
+        int diagonal = (int)MathF.Round((angle - MathF.PI / 4) / (MathF.PI / 2));
+        return 12 + ((diagonal % 4 + 4) % 4);
+    }
+
+    private static List<Plan> Candidates(Vector3 ownTower, Vector3 otherTower,
+        Hazard[] hazards, float openingOffset, float endingMargin, float speed, int? forcedAngle = null)
+    {
+        float startAngle = Angle(ownTower);
+        float gap = Wrap(Angle(otherTower) - startAngle);
+        // Tower positions lie on 30-degree outer or 45-degree inner slots. Map the
+        // measured clockwise separation to the guide's 120/150/180/210/240 plans.
+        float[] bands = [120, 150, 180, 210, 240];
+        float target = forcedAngle ?? bands.OrderBy(d => MathF.Abs(d * MathF.PI / 180 - gap)).First();
+        var points = new Vector3[7];
+        var path = new List<Vector3>();
+        var pointIndices = new int[7];
+        // Six XML-timed 1.432s windows must fit the configured role speed. Use a conservative
+        // budget for turning and PR path-following, while never planning a drop
+        // interval below the 5y chain-kill threshold.
+        float maxStep = NormalizePlanningSpeed(speed) * MeteorIntervalSeconds * MovementBudgetRatio;
+        float targetStep = TargetMeteorStep(target, maxStep);
+        float available = Math.Max(1, gap * 180 / MathF.PI - openingOffset - endingMargin);
+        float desiredArc = targetStep * 6f / Boundary * 180f / MathF.PI;
+        float usable = Math.Min(available, Math.Max(1, desiredArc - openingOffset));
+        // Trace the outer safe corridor. Every sample follows the arena edge around
+        // the actual fire and ice voidzones; if space is tight, stay at max radius.
+        for (int sample = 0; sample <= (int)MathF.Floor(usable * 2); sample++)
+        {
+            float t = openingOffset + sample / 2f;
+            float angle = startAngle + t * MathF.PI / 180;
+            float radius = 18.2f;
+            var u = new Vector2(MathF.Sin(angle), -MathF.Cos(angle));
+            foreach (var h in hazards)
+            {
+                var c = new Vector2(h.Center.X - 100, h.Center.Z - 100);
+                float projection = Vector2.Dot(c, u);
+                float rr = h.Radius + Margin;
+                float disc = rr * rr - (c.LengthSquared() - projection * projection);
+                if (disc >= 0) radius = Math.Max(radius, projection + MathF.Sqrt(disc) + 0.08f);
+            }
+            radius = Math.Min(radius, Boundary);
+            path.Add(Point(radius, angle));
+        }
+        // First drop offsets are chosen jointly, leaving space for the other
+        // runner's final drop. These are intended positions, not observed snapshots.
+        var cumulative = new List<float> { 0 };
+        for (int i = 1; i < path.Count; i++) cumulative.Add(cumulative[^1] + Distance(path[i - 1], path[i]));
+        // Seven drops divide this tower-specific safe arc into six movement intervals.
+        // Short tower gaps naturally yield shorter intervals for the pause patterns.
+        float length = cumulative[^1];
+        for (int i = 0; i < 7; i++)
+        {
+            int index = cumulative.FindIndex(d => d >= length * i / 6f);
+            if (index < 0) index = path.Count - 1;
+            pointIndices[i] = index;
+            points[i] = path[index];
+        }
+        points[0] = path[0];
+        // Keep even a fallback candidate for edge cases; TryPlanPair ranks it
+        // behind routes whose six intervals fit the cadence and blast spacing.
+        return [new Plan(points, target, length, path.ToArray(), pointIndices)];
+    }
+
+    public static bool TryPlanPair(Vector3[] startTowers, Hazard[] hazards, out Plan[] result,
+        int? manualFirstAngle = null, float firstSpeed = 6f, float secondSpeed = 6f)
+    {
+        result = Array.Empty<Plan>();
+        if (startTowers.Length != 2 || hazards.Length != 8) return false;
+        // First drops stay within the 3m tower footprint. The two runners can use
+        // different edges of their towers; they must not share a fixed first offset.
+        var openings = new[] { -8f, -6f, -4f, -2f, 0f, 2f, 4f, 6f, 8f };
+        var endings = new[] { 0f, 4f, 8f, 12f, 16f, 20f, 24f };
+        int? firstAngle = manualFirstAngle;
+        int? secondAngle = manualFirstAngle.HasValue ? 360 - manualFirstAngle.Value : null;
+        var first = openings.SelectMany(open => endings.SelectMany(end => Candidates(
+            startTowers[0], startTowers[1], hazards, open, end, firstSpeed, firstAngle)))
+            .Where(p => Distance(p.Points[0], startTowers[0]) <= 2.9f).ToArray();
+        var second = openings.SelectMany(open => endings.SelectMany(end => Candidates(
+            startTowers[1], startTowers[0], hazards, open, end, secondSpeed, secondAngle)))
+            .Where(p => Distance(p.Points[0], startTowers[1]) <= 2.9f).ToArray();
+        if (first.Length == 0 || second.Length == 0) return false;
+        float best = float.NegativeInfinity;
+        foreach (var p in first)
+            foreach (var q in second)
+            {
+                var dots = p.Points.Concat(q.Points).ToArray();
+                float minDistance = float.PositiveInfinity;
+                int safeCount = 0;
+                for (int i = 0; i < dots.Length; i++)
+                {
+                    if (Safe(dots[i], hazards)) safeCount++;
+                    for (int j = 0; j < i; j++) minDistance = Math.Min(minDistance, Distance(dots[i], dots[j]));
+                }
+                // Pick the pair that maximizes mutual comet separation; safe dots
+                // take precedence, with every angle case retaining a fallback plan.
+                float cadencePenalty = 0;
+                foreach (var plan in new[] { p, q })
+                {
+                    float speed = plan == p ? firstSpeed : secondSpeed;
+                    float maxStep = NormalizePlanningSpeed(speed)
+                        * MeteorIntervalSeconds * MovementBudgetRatio;
+                    float targetStep = TargetMeteorStep(plan.Degrees, maxStep);
+                    for (int i = 1; i < 7; i++)
+                    {
+                        float step = Distance(plan.Points[i - 1], plan.Points[i]);
+                        cadencePenalty += MathF.Abs(step - targetStep);
+                        if (step < MeteorMinimumSeparation) cadencePenalty += 10000f + (MeteorMinimumSeparation - step) * 100f;
+                        if (step > maxStep) cadencePenalty += 25f + (step - maxStep) * 50f;
+                    }
+                }
+                float score = safeCount * 1000f
+                    + (minDistance >= MeteorMinimumSeparation ? 10000f : -10000f)
+                    + minDistance * 10f - cadencePenalty;
+                if (score <= best) continue;
+                best = score;
+                result = [p, q];
+            }
+        return true;
+    }
+
+}
