@@ -15,9 +15,9 @@ using KodakkuAssist.Script;
 namespace MewDust.Dragonsong;
 
 [ScriptType(name: "龙诗P2 陨石落点", territorys: [968, 1112, 179],
-    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.1.8", author: "MewDust",
+    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.1.9", author: "MewDust",
     note: "",
-    updateInfo: "清空脚本说明，机制逻辑保持0.0.1.7。")]
+    updateInfo: "移除本人和另一名点名者基础跑速设置，内部均固定为6米/秒。")]
 public class DragonsongP2Meteors : IDisposable
 {
     private const string Prefix = "DSR_P2_Meteor_";
@@ -79,11 +79,8 @@ public class DragonsongP2Meteors : IDisposable
     [UserSetting("PR移动速度倍率")]
     public float GreenMoveSpeedMultiplier { get; set; } = 1.0f;
 
-    [UserSetting("本人基础跑速米/秒（普通移动默认6）")]
-    public float PlanningSpeed { get; set; } = 6f;
-
-    [UserSetting("另一名点名者基础跑速米/秒")]
-    public float PartnerPlanningSpeed { get; set; } = 6f;
+    private const float PlanningSpeed = 6f;
+    private const float PartnerPlanningSpeed = 6f;
 
     [UserSetting("PR移动忽略Y轴")]
     public bool GreenMoveIgnoreY { get; set; } = true;
