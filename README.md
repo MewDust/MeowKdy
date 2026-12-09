@@ -22,3 +22,7 @@
 参考：[KodakkuAssist 脚本编写指南](https://github.com/Karlin-Z/KodakkuAssistScriptLibrary/blob/main/script-writing-guide.md)。
 
 当前版本通过本机 KodakkuAssist 1.0.1.0 / Dalamud 引用的编译检查，0 错误、5 条警告；未进行游戏实战验收。
+
+## 龙诗P2陨石脚本（开发版）
+
+[龙诗P2陨石脚本](./MewDust/DragonsongP2Meteors.cs)，当前版本`0.0.1.2`；[实现说明与测试命令](./MewDust/DSR-P2-Meteors.md)。适用绝龙诗P2，支持五种起跑塔夹角的陨石点位与可选PR GreenMove自动移动（默认关闭），也可通过上述在线清单下载。已通过离线编译和路径检查，尚未进行封包回放或实战验收，部分速度预算样例仍有告警。
