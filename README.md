@@ -11,6 +11,8 @@
 - [可达鸭在线脚本库 JSON](https://raw.githubusercontent.com/MewDust/MeowKdy/main/OnlineRepo.json)：将此链接添加到可达鸭的在线脚本库。
 - [整合脚本](./MewDust/MeowKdy.cs)：也可下载后作为本地脚本加载，仅启用这一份。
 
+若搜索不到脚本，请同时开启脚本浏览器的“官方”“在线”“本地”筛选，并清空搜索词和作者筛选后刷新。同 GUID 的本地脚本会覆盖在线条目；同 GUID、同版本的官方条目也可能优先显示。只开“在线”会隐藏这些脚本，重复添加仓库不能解决。库地址末尾不要带空格或中文逗号。
+
 ## 来源与整合范围
 
 原作者：Cicero 灵视、Codaaaaaa、Usami、RyougiMio、Errer。
@@ -25,4 +27,4 @@
 
 ## 龙诗P2陨石脚本（开发版）
 
-[龙诗P2陨石脚本](./MewDust/DragonsongP2Meteors.cs)，当前版本`0.0.1.7`；[实现说明与测试命令](./MewDust/DSR-P2-Meteors.md)。适用绝龙诗P2，支持五种起跑塔夹角的陨石点位与可选PR GreenMove自动移动（默认关闭），也可通过上述在线清单下载。已通过离线编译和路径检查，尚未进行封包回放或实战验收，部分速度预算样例仍有告警。
+[龙诗P2陨石脚本](./MewDust/DragonsongP2Meteors.cs)，当前版本`0.0.1.8`；[实现说明与测试命令](./MewDust/DSR-P2-Meteors.md)。适用绝龙诗P2，支持五种起跑塔夹角的陨石点位与可选PR GreenMove自动移动（默认关闭），也可通过上述在线清单下载。已通过离线编译和路径检查，尚未进行封包回放或实战验收，部分速度预算样例仍有告警。

@@ -15,9 +15,9 @@ using KodakkuAssist.Script;
 namespace MewDust.Dragonsong;
 
 [ScriptType(name: "龙诗P2 陨石落点", territorys: [968, 1112, 179],
-    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.1.7", author: "MewDust",
-    note: "圣杖二运陨石，共5种角度：120°、150°、180°、210°、240°。默认仅显示本人；可选启用PR GreenMove自动移动（默认关闭）。测试限忆罪宫(1112)、绝龙诗(968/地图758)和区域179/地图28或758：/Mewys 120（或其余4种角度），自动画模拟冰火区和双方七点；/Mewys off取消。IPC：MewDust.DSR.Mewys，字符串参数120或off。开发版待回放验证。",
-    updateInfo: "本人受到28651后清除第二轮塔指路并停止PR移动。")]
+    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.1.8", author: "MewDust",
+    note: "",
+    updateInfo: "清空脚本说明，机制逻辑保持0.0.1.7。")]
 public class DragonsongP2Meteors : IDisposable
 {
     private const string Prefix = "DSR_P2_Meteor_";
