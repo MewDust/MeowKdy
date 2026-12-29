@@ -16,13 +16,13 @@
   {
     "Name": "龙诗P2 陨石落点",
     "Guid": "a3128a0e-14aa-4128-ac2e-61a5ed2b365b",
-    "Version": "0.0.1.12",
+    "Version": "0.0.1.13",
     "Author": "MewDust",
     "Repo": "https://github.com/MewDust/MeowKdy",
-    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/8f710105733474ff4cc0948b9687fb899cfb7d3a/MewDust/DragonsongP2Meteors.cs",
+    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/dd60c5d6cc8c92f98ee173cc263b41e128b59660/MewDust/DragonsongP2Meteors.cs",
     "Note": "",
-    "UpdateInfo": "恢复各角度沿安全走廊绘制陨石折线。",
-    "UpdateTime": "2026-12-29T08:39:44Z",
+    "UpdateInfo": "无完整安全双人方案时仍绘制参考点，并禁用未验证路线自动移动。",
+    "UpdateTime": "2026-12-29T09:43:12Z",
     "TerritoryIds": [
       968,
       1112,
