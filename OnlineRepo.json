@@ -16,13 +16,13 @@
   {
     "Name": "龙诗P2 陨石落点",
     "Guid": "a3128a0e-14aa-4128-ac2e-61a5ed2b365b",
-    "Version": "0.0.1.13",
+    "Version": "0.0.2.4",
     "Author": "MewDust",
     "Repo": "https://github.com/MewDust/MeowKdy",
-    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/dd60c5d6cc8c92f98ee173cc263b41e128b59660/MewDust/DragonsongP2Meteors.cs",
+    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/09a5ea3d42b8bdf94fc98cc4816e7385cbdd1d0e/MewDust/DragonsongP2Meteors.cs",
     "Note": "",
-    "UpdateInfo": "无完整安全双人方案时仍绘制参考点，并禁用未验证路线自动移动。",
-    "UpdateTime": "2026-12-29T09:43:12Z",
+    "UpdateInfo": "严格规划无解时，绘制和绿玩移动共用评分最优的参考路线。本人踩塔后起跑，按本人陨石命中逐段推进。",
+    "UpdateTime": "2026-12-29T10:20:13Z",
     "TerritoryIds": [
       968,
       1112,
