@@ -16,13 +16,13 @@
   {
     "Name": "龙诗P2 陨石落点",
     "Guid": "a3128a0e-14aa-4128-ac2e-61a5ed2b365b",
-    "Version": "0.0.2.7",
+    "Version": "0.0.3.2",
     "Author": "MewDust",
     "Repo": "https://github.com/MewDust/MeowKdy",
-    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/8698162e38d57a09f35e502a1751b21d458e0f0d/MewDust/DragonsongP2Meteors.cs",
+    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/eab644098c16502a2a85e134fe5f981716c609e0/MewDust/DragonsongP2Meteors.cs",
     "Note": "",
-    "UpdateInfo": "自动优化陨石点位与塔前路线，超出3秒规划预算仍持续移动。",
-    "UpdateTime": "2026-12-30T08:27:20Z",
+    "UpdateInfo": "按两名点名者起跑塔的顺时针夹角分档。按冰火区内的实际回塔路径校验三秒进塔，优化长线落点。",
+    "UpdateTime": "2026-12-30T16:42:14Z",
     "TerritoryIds": [
       968,
       1112,
