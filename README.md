@@ -27,4 +27,4 @@
 
 ## 龙诗P2陨石脚本（开发版）
 
-[龙诗P2陨石脚本](./MewDust/DragonsongP2Meteors.cs) 当前版本为 `0.0.2.4`，可通过在线清单下载。[实现说明与测试命令](./MewDust/DSR-P2-Meteors.md) 包含五种起跑角度和移动时序。PR GreenMove 默认关闭。开启后，严格规划失败时也会沿参考路线移动，陨石间距和回塔时间可能不满足要求。
+[龙诗P2陨石脚本](./MewDust/DragonsongP2Meteors.cs) 当前版本为 `0.0.3.2`，可通过在线清单下载。[实现说明与测试命令](./MewDust/DSR-P2-Meteors.md) 包含五种起跑角度和移动时序。PR GreenMove 默认关闭。开启后，严格规划失败时也会沿参考路线移动，陨石间距和回塔时间可能不满足要求。
