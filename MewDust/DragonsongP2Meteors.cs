@@ -15,9 +15,9 @@ using KodakkuAssist.Script;
 namespace MewDust.Dragonsong;
 
 [ScriptType(name: "龙诗P2 陨石落点", territorys: [968, 1112, 179],
-    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.2.4", author: "MewDust",
+    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.2.7", author: "MewDust",
     note: "",
-    updateInfo: "严格规划无解时，绘制和绿玩移动共用评分最优的参考路线。本人踩塔后起跑，按本人陨石命中逐段推进。")]
+    updateInfo: "陨石移动自动绕行，回塔优先塔心，时间紧时就近进圈，超过3秒预算仍继续移动。")]
 public class DragonsongP2Meteors : IDisposable
 {
     private const string Prefix = "DSR_P2_Meteor_";
@@ -55,6 +55,7 @@ public class DragonsongP2Meteors : IDisposable
     private bool active, planned, pending;
     private bool own29564Received;
     private bool meteorMoveStarted;
+    private int submittedMeteorStage = -1;
     private int own25577Count;
     private Plan[] plans;
     private ulong[] runnerIds = Array.Empty<ulong>();
@@ -115,6 +116,7 @@ public class DragonsongP2Meteors : IDisposable
         greenMoveAborted = false;
         if (!greenMoveActive) warnedGreenMove = false;
         active = planned = pending = own29564Received = meteorMoveStarted = false;
+        submittedMeteorStage = -1;
         lastDrawViewpoint = 0;
         secondTowerMovePending = false;
         prey.Clear(); Array.Clear(towerSlots); Array.Clear(towerPositions); actualStartTowers.Clear(); drops.Clear(); own25577Sources.Clear(); own25577Count = 0; completed.Clear(); plans = null; runnerIds = Array.Empty<ulong>(); secondTowerTargets = Array.Empty<Vector3>(); routeHazards = Array.Empty<Hazard>();
@@ -209,6 +211,7 @@ public class DragonsongP2Meteors : IDisposable
         lock (gate)
         {
             if (greenMoveTestActive && accessory != null) StopMewysGreenMove(accessory);
+            if (active && accessory != null) Reset(accessory);
             if (accessory != null && greenMoveActive)
             {
                 greenMoveAborted = true;
@@ -578,7 +581,8 @@ public class DragonsongP2Meteors : IDisposable
 
         // Ice/fire zones are gone by the second-tower phase. This preview uses
         // the same post-clear route assumption as the strict time-budget check.
-        if (!TryBuildSafeRoute(plan.Points[6], secondTower, Array.Empty<Hazard>(), out var route))
+        if (!TryTowerRoute(plan.Points[6], secondTower, Array.Empty<Hazard>(),
+                (runner == 0 ? EffectiveOwnPlanningSpeed() : PartnerPlanningSpeed) * TowerTransferWindowSeconds, out var route))
         {
             a.Log.Debug($"Mewys：{(runner == 0 ? "青色" : "橙色")}终点塔圈已绘制，当前模拟危险区下没有安全转塔折线。");
             return;
@@ -812,19 +816,41 @@ public class DragonsongP2Meteors : IDisposable
             || meteorMoveStarted || greenMoveActive || greenMoveAborted) return;
         int runner = Array.IndexOf(runnerIds, a.Data.Me);
         if (runner < 0 || runner >= plans.Length) return;
-        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == a.Data.Me);
-        if (player == null || player.IsDead
-            || !TryOpeningRoute(player.Position, plans[runner].Points[0], routeHazards, out var opening))
-        {
-            greenMoveAborted = true;
-            a.Method.SendChat("/e 本人29564已结算，但至首颗陨石没有可用安全起步段；保留指路，请手动移动。");
-            return;
-        }
-        for (int i = 0; i < opening.Length; i++)
-        {
-            if (!GreenMoveToPoint(opening[i], a, clearQueue: i == 0 && GreenMoveClearQueueBeforeMove)) return;
-        }
         meteorMoveStarted = true;
+        SubmitMeteorStage(a, a.Data.Me, generation, 0, false);
+    }
+
+    private void SubmitMeteorStage(ScriptAccessory a, ulong owner, long token, int stage, bool retry)
+    {
+        if (disposed || token != generation || !meteorMoveStarted || !EnableGreenMove
+            || greenMoveAborted || a.Data.Me != owner || own25577Count != stage) return;
+        int runner = Array.IndexOf(runnerIds, owner);
+        if (runner < 0 || runner >= plans.Length) return;
+        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == owner);
+        if (player?.IsDead == true) { Reset(a); return; }
+        var plan = plans[runner];
+        if (player != null)
+        {
+            if (stage > 0 && !retry && greenMoveActive && submittedMeteorStage == stage - 1
+                && GreenMoveAlongPlannedLeg(a, plan, stage - 1, stage))
+            {
+                submittedMeteorStage = stage;
+                return;
+            }
+            if (greenMoveAborted) return;
+            var hazards = retry ? CurrentHazards(a) : routeHazards;
+            if (TryBuildSafeRoute(player.Position, plan.Points[stage], hazards, out var route))
+            {
+                for (int i = 0; i < route.Length; i++)
+                    if (!GreenMoveToPoint(route[i], a, i == 0 && (stage > 0 || GreenMoveClearQueueBeforeMove))) return;
+                submittedMeteorStage = stage;
+                return;
+            }
+        }
+        a.Method.RunDelayed(80, () =>
+        {
+            lock (gate) SubmitMeteorStage(a, owner, token, stage, true);
+        });
     }
 
     private static bool TryOpeningRoute(Vector3 start, Vector3 target, Hazard[] hazards, out Vector3[] route)
@@ -913,17 +939,8 @@ public class DragonsongP2Meteors : IDisposable
                 own25577Count++;
                 completed[a.Data.Me] = Math.Min(own25577Count, 7);
                 if (own25577Count == 7) FinishOwnMeteorRun(a);
-                else if (meteorMoveStarted && EnableGreenMove && own29564Received && !greenMoveAborted
-                    && greenMoveOwner == a.Data.Me)
-                {
-                    int ownRunner = Array.IndexOf(runnerIds, a.Data.Me);
-                    if (ownRunner >= 0 && !GreenMoveAlongPlannedLeg(a, plans[ownRunner], own25577Count - 1, own25577Count))
-                    {
-                        greenMoveAborted = true;
-                        GreenMoveStopAndClear(a);
-                        a.Method.SendChat("/e 本人陨石命中后安全折线路径提交失败，PR停止；请手动处理。");
-                    }
-                }
+                else if (meteorMoveStarted && own29564Received)
+                    SubmitMeteorStage(a, a.Data.Me, generation, own25577Count, false);
             }
             if (drops.Contains(e.SourceId)) return;
             // 每颗陨石是独立实体；一次AOE会对多人发事件，按来源实体去重，不按受伤者计数。
@@ -945,10 +962,11 @@ public class DragonsongP2Meteors : IDisposable
         }
     }
 
-    // Four half-degree samples per visible segment and per GreenMove target.
+    // Both the visible line and GreenMove use the same chords of at most 2°.
+    private const int CorridorStride = 4;
     private static int NextCorridorIndex(Plan plan, int cursor, int end, Hazard[] hazards)
     {
-        int next = Math.Min(cursor + 4, end);
+        int next = Math.Min(cursor + CorridorStride, end);
         return SegmentSafe(plan.Path[cursor], plan.Path[next], hazards) ? next : cursor + 1;
     }
 
@@ -1062,67 +1080,59 @@ public class DragonsongP2Meteors : IDisposable
         return Point(18f, (quadrant + 2) * MathF.PI / 2) with { Y = startTower.Y };
     }
 
+    // Use a single graph search for the whole tower circle. Each reached node
+    // can enter the near edge or approach a different side around a voidzone.
+    private static bool TryTowerRoute(Vector3 start, Vector3 tower, Hazard[] hazards,
+        float budget, out Vector3[] route)
+    {
+        bool center = TryBuildSafeRoute(start, tower, hazards, out route);
+        if (center && PolylineLength(start, route) <= budget) return true;
+        if (TryBuildSafeRoute(start, tower, hazards, out var entry, 2.7f))
+        {
+            route = entry;
+            return true;
+        }
+        return center;
+    }
+
     private void FinishOwnMeteorRun(ScriptAccessory a)
     {
         ulong me = a.Data.Me;
         meteorMoveStarted = false;
         a.Method.RemoveDraw($"^{Prefix}{me:X}_");
         int runner = Array.IndexOf(runnerIds, me);
-        if (runner < 0 || runner >= secondTowerTargets.Length)
-        {
-            a.Method.SendChat("/e 本人七次25577已结算，但Karlin点名分组缺失；请按队伍分配手动踩塔。");
-            GreenMoveStopAndClear(a);
-            return;
-        }
-
+        if (runner < 0 || runner >= secondTowerTargets.Length) return;
         var target = secondTowerTargets[runner];
         DrawSecondTower(a, me, target);
         secondTowerMovePending = true;
         if (!EnableGreenMove) return;
-        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == me);
-        if (player == null || player.IsDead) { GreenMoveStopAndClear(a); return; }
-        var hazards = CurrentHazards(a);
-        if (!TryBuildSafeRoute(player.Position, target, hazards, out var route))
-        {
-            greenMoveAborted = true;
-            GreenMoveStopAndClear(a);
-            return;
-        }
-
-        float transferLength = PolylineLength(player.Position, route);
-        float availableDistance = EffectiveOwnPlanningSpeed() * TowerTransferWindowSeconds;
-        if (transferLength > availableDistance)
-        {
-            greenMoveAborted = true;
-            a.Method.SendChat($"/e 本人七次25577已结算，但按当前移速回塔需要{transferLength:F1}米，剩余窗口最多{availableDistance:F1}米；请按塔圈手动移动。");
-            GreenMoveStopAndClear(a);
-            return;
-        }
-
-        if (route.Length == 0 || !SegmentSafe(player.Position, route[0], hazards))
-        {
-            greenMoveAborted = true;
-            a.Method.SendChat("/e 本人七次25577已结算，但实际站位至第二轮塔首段不安全；请按塔圈手动移动。");
-            GreenMoveStopAndClear(a);
-            return;
-        }
-
-        // Replace every remaining meteor command with the route from the actual
-        // player position; stale queued points must not pull us away from the tower.
-        // A previous meteor-leg safety stop does not disable this independently
-        // validated route to the tower.
         greenMoveAborted = false;
-        bool first = true;
-        foreach (var waypoint in route)
+        TryTransfer(a, me, target, generation, Environment.TickCount64);
+    }
+
+    private void TryTransfer(ScriptAccessory a, ulong owner, Vector3 tower, long token, long started)
+    {
+        if (disposed || generation != token || !secondTowerMovePending || !EnableGreenMove
+            || greenMoveAborted || a.Data.Me != owner || own25577Count != 7) return;
+        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == owner);
+        if (player?.IsDead == true) { Reset(a); return; }
+        var hazards = CurrentHazards(a);
+        float seconds = Math.Max(0, TowerTransferWindowSeconds - (Environment.TickCount64 - started) / 1000f);
+        if (player == null || !TryTowerRoute(player.Position, tower, hazards,
+                EffectiveOwnPlanningSpeed() * seconds, out var route))
         {
-            if (!GreenMoveToPoint(waypoint, a, clearQueue: first, waitForQueuedCast: false))
+            // Never cross a live hazard to force a transfer. A despawn or an
+            // updated position can open the path before the tower resolves.
+            a.Method.RunDelayed(80, () =>
             {
-                greenMoveAborted = true;
-                GreenMoveStopAndClear(a);
-                return;
-            }
-            first = false;
+                lock (gate) TryTransfer(a, owner, tower, token, started);
+            });
+            return;
         }
+
+        // The three-second budget chooses the goal. It never cancels movement.
+        for (int i = 0; i < route.Length; i++)
+            if (!GreenMoveToPoint(route[i], a, clearQueue: i == 0, waitForQueuedCast: false)) return;
     }
 
     [ScriptMethod(name: "本人第二轮塔结算后停止移动", eventType: EventTypeEnum.ActionEffect,
@@ -1142,15 +1152,32 @@ public class DragonsongP2Meteors : IDisposable
         }
     }
 
-    private static bool TryBuildSafeRoute(Vector3 start, Vector3 destination, Hazard[] hazards, out Vector3[] route)
+    private static bool TryBuildSafeRoute(Vector3 start, Vector3 destination, Hazard[] hazards, out Vector3[] route, float entryRadius = 0)
     {
         route = Array.Empty<Vector3>();
         // P2's ice/fire object set may despawn between the seventh comet and the
         // tower movement. Use only hazards still present in the live object table.
-        if (hazards == null || hazards.Length > 8 || !Safe(start, hazards) || !Safe(destination, hazards)) return false;
-        if (Distance(start, destination) < 0.05f) { route = [destination]; return true; }
+        if (hazards == null || !Safe(start, hazards)
+            || !float.IsFinite(destination.X) || !float.IsFinite(destination.Z)) return false;
+        if (entryRadius == 0 && !Safe(destination, hazards)) return false;
+        Vector3 NearPoint(Vector3 p)
+        {
+            float d = Distance(p, destination);
+            return d <= entryRadius ? p : Vector3.Lerp(destination, p, entryRadius / d);
+        }
+        var direct = NearPoint(start);
+        if (SegmentSafe(start, direct, hazards)) { route = [direct]; return true; }
 
         var nodes = new List<Vector3> { start, destination };
+        if (entryRadius > 0)
+        {
+            for (int i = 0; i < 72; i++)
+            {
+                float angle = i * MathF.Tau / 72;
+                var candidate = destination + new Vector3(MathF.Sin(angle), 0, -MathF.Cos(angle)) * entryRadius;
+                if (Safe(candidate, hazards)) nodes.Add(candidate);
+            }
+        }
         float[] radii = [19.0f, 19.8f, 20.35f, 20.58f];
         for (int radiusIndex = 0; radiusIndex < radii.Length; radiusIndex++)
             for (int step = 0; step < 72; step++)
@@ -1159,6 +1186,7 @@ public class DragonsongP2Meteors : IDisposable
                 if (Safe(candidate, hazards)) nodes.Add(candidate);
             }
 
+        Vector3 entryPoint = destination;
         int count = nodes.Count;
         var costs = Enumerable.Repeat(float.PositiveInfinity, count).ToArray();
         var previous = Enumerable.Repeat(-1, count).ToArray();
@@ -1172,7 +1200,18 @@ public class DragonsongP2Meteors : IDisposable
             if (current < 0 || float.IsPositiveInfinity(costs[current])) break;
             if (current == 1) break;
             visited[current] = true;
-            for (int next = 1; next < count; next++)
+            if (entryRadius > 0)
+            {
+                var near = NearPoint(nodes[current]);
+                float through = costs[current] + Distance(nodes[current], near);
+                if (through < costs[1] && SegmentSafe(nodes[current], near, hazards))
+                {
+                    entryPoint = near;
+                    costs[1] = through;
+                    previous[1] = current;
+                }
+            }
+            for (int next = entryRadius > 0 ? 2 : 1; next < count; next++)
             {
                 if (visited[next] || next == current) continue;
                 float distance = Distance(nodes[current], nodes[next]);
@@ -1183,15 +1222,16 @@ public class DragonsongP2Meteors : IDisposable
             }
         }
         if (previous[1] < 0) return false;
+        nodes[1] = entryPoint;
         var reversed = new List<Vector3>();
         for (int node = 1; node != 0; node = previous[node])
         {
             if (node < 0 || previous[node] < 0) return false;
-            reversed.Add(nodes[node]);
+            if (reversed.Count == 0 || reversed[^1] != nodes[node]) reversed.Add(nodes[node]);
         }
         reversed.Reverse();
         route = reversed.ToArray();
-        return route.Length > 0 && Vector3.Distance(route[^1], destination) < 0.001f;
+        return route.Length > 0 && Distance(route[^1], destination) <= entryRadius + 0.001f;
     }
 
     private bool GreenMoveToPoint(Vector3 target, ScriptAccessory a, bool clearQueue, bool? waitForQueuedCast = null)
@@ -1333,14 +1373,14 @@ public class DragonsongP2Meteors : IDisposable
 
     public readonly record struct Hazard(Vector3 Center, float Radius);
     public sealed record Plan(Vector3[] Points, float Degrees, float Length, Vector3[] Path, int[] PointIndices);
-    private const float Margin = 0.35f, Boundary = 20.65f;
+    private const float Margin = 0.35f, Boundary = 20.65f, CorridorFloor = 18.2f;
     private static float Distance(Vector3 a, Vector3 b) => Vector2.Distance(new(a.X, a.Z), new(b.X, b.Z));
     private const float MeteorIntervalSeconds = 1.432f;
     private const float MeteorMinimumSeparation = 6f;
     private const float MovementBudgetRatio = 0.93f;
     // Replay measurement: seventh 25577 at 15:29:14.687, second-tower
-    // resolution at 15:29:17.995. The post-seventh-meteor window is 3.308s.
-    private const float TowerTransferWindowSeconds = 3.308f;
+    // resolution at 15:29:17.995. Reserve 0.308s of the observed 3.308s.
+    private const float TowerTransferWindowSeconds = 3f;
     private const float TowerTransferReserveMeters = 0.1f;
     private const float TerminalPointMaxDistance = 8f;
     private static bool CadenceFits(Plan plan, float speed)
@@ -1400,6 +1440,55 @@ public class DragonsongP2Meteors : IDisposable
         return planned;
     }
 
+    // Smooth the outer envelope ahead of each lava/ice obstruction. A single
+    // protruding circle must not force a full sweep at the fence radius.
+    private static Plan AdaptiveArc(Vector3 startTower, float band, float opening, float step,
+        float floor, Hazard[] hazards)
+    {
+        float start = Angle(startTower) + opening * MathF.PI / 180;
+        float limit = step * 6;
+        int count = (int)MathF.Ceiling(limit / 16 * 360 / MathF.PI) + 2;
+        var radii = new float[count];
+        for (int i = 0; i < count; i++)
+        {
+            float angle = start + i * MathF.PI / 360;
+            float radius = Math.Min(floor, CorridorFloor + i * 0.115f);
+            foreach (var h in hazards)
+            {
+                float d = Distance(h.Center, new(100, 0, 100));
+                float proj = d * MathF.Cos(angle - Angle(h.Center));
+                float clearance = h.Radius + Margin;
+                float disc = clearance * clearance - d * d + proj * proj;
+                if (disc > 0) radius = Math.Max(radius, proj + MathF.Sqrt(disc) + 0.08f);
+            }
+            radii[i] = Math.Min(Boundary - 0.01f, radius);
+        }
+        for (int i = 1; i < count; i++) radii[i] = Math.Max(radii[i], radii[i - 1] - 0.085f);
+        for (int i = count - 2; i >= 0; i--) radii[i] = Math.Max(radii[i], radii[i + 1] - 0.085f);
+        var path = new List<Vector3> { Point(radii[0], start) };
+        var points = new Vector3[7];
+        points[0] = path[0];
+        var indices = new int[7];
+        float length = 0;
+        int leg = 1;
+        for (int i = 1; i < count; i++)
+        {
+            var next = Point(radii[i], start + i * MathF.PI / 360);
+            float delta = Distance(path[^1], next);
+            if (length + delta >= leg * step)
+            {
+                var point = Vector3.Lerp(path[^1], next, (leg * step - length) / delta);
+                points[leg] = point;
+                indices[leg] = path.Count;
+                path.Add(point);
+                if (++leg == 7) return new Plan(points, band, limit, path.ToArray(), indices);
+            }
+            length += delta;
+            path.Add(next);
+        }
+        return null;
+    }
+
     private static Plan[] BuildBestReferencePair(Vector3[] towers, Hazard[] hazards,
         float firstSpeed, float secondSpeed, Vector3[] towerTargets, out double bestScore)
     {
@@ -1425,6 +1514,26 @@ public class DragonsongP2Meteors : IDisposable
                     options.AddRange(Candidates(towers[runner], towers[1 - runner], hazards,
                         open, 0, speed, towerTargets[runner], legBudget: step));
             }
+            float band = options[0].Degrees;
+            // Sweep equal-angle arcs at finer offsets. Use the actual safe
+            // radius to cap the six legs, not the distance between endpoints.
+            if (band >= 150)
+            {
+                foreach (float open in new[] { -5f, -3f, 1f, 3f, 4.5f, 5f })
+                    foreach (float step in new[] { 6.65f, 7.2f, budget - 0.1f, budget, fullStep - 0.40f, fullStep - 0.15f })
+                    {
+                        var arc = CircularArc(Angle(towers[runner]) + open * MathF.PI / 180,
+                            band - open, band, hazards, step);
+                        if (arc != null && PairPlanSafe([arc], hazards)) options.Add(arc);
+                    }
+            }
+            float[] steps = band == 120 ? [6.36f, 6.4f, 6.44f, 6.48f, 6.52f, 6.56f, 6.6f] : [6.65f, 7.2f, budget - 0.1f, fullStep - 0.26f, fullStep - 0.1f];
+            foreach (float open in new[] { -5f, -4f, -3f, 0f, 3f, 4f, 5f })
+                foreach (float step in steps)
+                {
+                    var arc = AdaptiveArc(towers[runner], band, open, step, band == 120 ? 20.50f : 18.2f, hazards);
+                    if (arc != null && PairPlanSafe([arc], hazards)) options.Add(arc);
+                }
             return options.Where(p => p.PointIndices.Zip(p.PointIndices.Skip(1), (a, b) => a < b).All(x => x)).ToArray();
         }
         var first = ReferenceOptions(0, firstSpeed);
@@ -1438,34 +1547,80 @@ public class DragonsongP2Meteors : IDisposable
             hazards, firstSpeed, firstLimit)).ToArray();
         var secondPenalties = second.Select(p => ReferenceRoutePenalty(p, towers[1], towerTargets[1],
             hazards, secondSpeed, secondLimit)).ToArray();
+        // Account for a short opening window and PR's stop tolerance at the
+        // two seams where the other player's last drop approaches our first.
+        static Vector3 EarlyDrop(Vector3 tower, Plan p, float speed)
+        {
+            float d = Distance(tower, p.Points[0]);
+            return Vector3.Lerp(tower, p.Points[0], Math.Min(1, speed * 0.2f / Math.Max(0.01f, d)));
+        }
+        // Reject infeasible pairs before comparing smoothness or route length.
+        // Keep a ranked fallback only if no fully runnable pair is available.
+        static bool Fits(Plan p, Vector3 tower, Vector3 end, Hazard[] zones, float speed)
+        {
+            if (Distance(p.Points[0], tower) > 2.9f || !PairPlanSafe([p], zones)
+                || OpeningSpacingPenalty(p, tower, speed) > 0
+                || Distance(p.Points[6], end) - 2.7f + TowerTransferReserveMeters > speed * TowerTransferWindowSeconds)
+                return false;
+            for (int i = 1; i < 7; i++)
+            {
+                float length = 0;
+                for (int j = p.PointIndices[i - 1]; j < p.PointIndices[i]; j++)
+                    length += Distance(p.Path[j], p.Path[j + 1]);
+                if (length > speed * MeteorIntervalSeconds) return false;
+            }
+            return true;
+        }
+        var firstFits = first.Select(p => Fits(p, towers[0], towerTargets[0], hazards, firstSpeed)).ToArray();
+        var secondFits = second.Select(p => Fits(p, towers[1], towerTargets[1], hazards, secondSpeed)).ToArray();
+        bool foundFeasible = false;
+        var firstDrops = first.Select(p => EarlyDrop(towers[0], p, firstSpeed)).ToArray();
+        var secondDrops = second.Select(p => EarlyDrop(towers[1], p, secondSpeed)).ToArray();
         for (int firstIndex = 0; firstIndex < first.Length; firstIndex++)
             for (int secondIndex = 0; secondIndex < second.Length; secondIndex++)
             {
                 var p = first[firstIndex];
                 var q = second[secondIndex];
                 double score = firstPenalties[firstIndex] + secondPenalties[secondIndex] + p.Length + q.Length;
-                if (score >= bestScore) continue;
+                bool feasible = firstFits[firstIndex] && secondFits[secondIndex];
+                if ((foundFeasible && !feasible) || (feasible == foundFeasible && score >= bestScore)) continue;
+                float seam = Math.Min(Distance(firstDrops[firstIndex], q.Points[6]),
+                    Distance(secondDrops[secondIndex], p.Points[6]));
+                feasible &= seam >= MeteorMinimumSeparation;
+                score += 30000 * Math.Max(0, MeteorMinimumSeparation + 0.23f - seam);
                 foreach (var a in p.Points)
                     foreach (var b in q.Points)
                     {
                         float distance = Distance(a, b);
+                        feasible &= distance >= MeteorMinimumSeparation;
+                        score += 30000 * Math.Max(0, MeteorMinimumSeparation + 0.22f - distance);
                         if (distance < MeteorMinimumSeparation)
                             score += 50000 + (MeteorMinimumSeparation - distance) * 10000;
                     }
-                if (!double.IsFinite(score) || score >= bestScore) continue;
+                if (!double.IsFinite(score) || (foundFeasible && !feasible)
+                    || (feasible == foundFeasible && score >= bestScore)) continue;
+                foundFeasible = feasible;
                 bestScore = score;
                 bestPair = [p, q];
             }
         return bestPair;
     }
 
+    private static float OpeningSpacingPenalty(Plan plan, Vector3 tower, float speed)
+    {
+        float reach = NormalizePlanningSpeed(speed) * 0.2f;
+        var first = Vector3.Lerp(tower, plan.Points[0], Math.Min(1f, reach / Math.Max(0.01f, Distance(tower, plan.Points[0]))));
+        return 30000 * Math.Max(0, MeteorMinimumSeparation + 0.26f - Distance(first, plan.Points[1]));
+    }
+
     private static double ReferenceRoutePenalty(Plan plan, Vector3 startTower, Vector3 targetTower,
         Hazard[] hazards, float speed, float movementLimit)
     {
-        double score = 0;
+        double score = OpeningSpacingPenalty(plan, startTower, speed);
         float openingDistance = Distance(plan.Points[0], startTower);
         if (openingDistance > 2.9f) score += 2000 + (openingDistance - 2.9f) * 1000;
         score += openingDistance * 10;
+        if (openingDistance > 1.7f) score += (openingDistance - 1.7f) * 3000;
 
         for (int i = 0; i < plan.Points.Length; i++)
         {
@@ -1486,8 +1641,10 @@ public class DragonsongP2Meteors : IDisposable
             float routeLength = 0;
             for (int i = plan.PointIndices[leg - 1] + 1; i <= plan.PointIndices[leg]; i++)
                 routeLength += Distance(plan.Path[i - 1], plan.Path[i]);
-            if (routeLength > movementLimit) score += 100 + (routeLength - movementLimit) * 100;
-            if (routeLength > physicalLimit) score += 10000 + (routeLength - physicalLimit) * 2000;
+            float spacing = Distance(plan.Points[leg - 1], plan.Points[leg]);
+            score += 30000 * Math.Max(0, MeteorMinimumSeparation + 0.26f - spacing);
+            if (routeLength > movementLimit) score += 100 + (routeLength - movementLimit) * 250;
+            if (routeLength > physicalLimit + 0.001f) score += 100000 + (routeLength - physicalLimit) * 2000;
         }
 
         float terminalDistance = Distance(plan.Points[6], targetTower);
@@ -1496,9 +1653,14 @@ public class DragonsongP2Meteors : IDisposable
         // Post-clear distance is a chord inside the arena. Live hazards are
         // independently checked from the real player position on hit seven.
         score += terminalDistance * 8;
+        // Keep the constant-radius arc when it also meets the handoff budget.
+        var center = new Vector3(100, 0, 100);
+        float midRadius = Distance(plan.Points[3], center);
+        if (plan.Degrees >= 150 && plan.Path.Any(p => Math.Abs(Distance(p, center) - midRadius) > 0.1f))
+            score += 1600;
         float excess = terminalDistance + TowerTransferReserveMeters
             - NormalizePlanningSpeed(speed) * TowerTransferWindowSeconds;
-        if (excess > 0) score += 3000 + excess * 500;
+        if (excess > 0) score += 10000 + excess * 1000;
         return score;
     }
 
@@ -1565,6 +1727,53 @@ public class DragonsongP2Meteors : IDisposable
         return 12 + ((diagonal % 4 + 4) % 4);
     }
 
+    // Choose one radius for the whole clockwise sweep. For each expanded ice/fire
+    // circle the outer radial intersection is largest on the ray nearest its centre.
+    private static Plan CircularArc(float start, float spanDegrees, float band, Hazard[] hazards,
+        float? legBudget)
+    {
+        const float radians = MathF.PI / 180f;
+        float sweep = spanDegrees * radians;
+        float maxLength = legBudget.HasValue ? legBudget.Value * 6f : float.PositiveInfinity;
+        sweep = Math.Min(sweep, maxLength / CorridorFloor);
+        float radius = CorridorFloor;
+        foreach (var h in hazards)
+        {
+            float offset = Wrap(Angle(h.Center) - start);
+            float nearest = offset <= sweep ? 0f : Math.Min(offset - sweep, MathF.Tau - offset);
+            float distance = Distance(h.Center, new Vector3(100, 0, 100));
+            float projection = distance * MathF.Cos(nearest);
+            float clearance = h.Radius + Margin;
+            float disc = clearance * clearance - (distance * distance - projection * projection);
+            if (disc >= 0f)
+                radius = Math.Max(radius, projection + MathF.Sqrt(disc) + 0.08f);
+        }
+
+        // Keep the existing fence margin even after converting back to world coordinates.
+        // Truncate speed-based candidates by arc length, never by the end-to-end chord.
+        radius = Math.Min(radius, Boundary - 0.001f);
+        sweep = Math.Min(sweep, maxLength / radius);
+        if (!float.IsFinite(sweep) || sweep <= 0) return null;
+
+        // Each of the six legs has the same angle and ends exactly on a PR waypoint.
+        int perLeg = CorridorStride * Math.Max(1, (int)MathF.Ceiling(sweep / (6f * 2f * radians)));
+        var path = new Vector3[6 * perLeg + 1];
+        for (int i = 0; i < path.Length; i++)
+        {
+            path[i] = Point(radius, start + sweep * i / (path.Length - 1));
+            if (i > 0 && i % CorridorStride == 0
+                && !SegmentSafe(path[i - CorridorStride], path[i], hazards)) return null;
+        }
+        var indices = new int[7];
+        var points = new Vector3[7];
+        for (int i = 0; i < points.Length; i++)
+        {
+            indices[i] = i * perLeg;
+            points[i] = path[indices[i]];
+        }
+        return new Plan(points, band, radius * sweep, path, indices);
+    }
+
     private static List<Plan> Candidates(Vector3 ownTower, Vector3 otherTower,
         Hazard[] hazards, float openingOffset, float endingMargin, float speed,
         Vector3? towerTarget = null, int? forcedAngle = null, float? legBudget = null)
@@ -1575,9 +1784,6 @@ public class DragonsongP2Meteors : IDisposable
         // measured clockwise separation to the guide's 120/150/180/210/240 plans.
         float[] bands = [120, 150, 180, 210, 240];
         float target = forcedAngle ?? bands.OrderBy(d => MathF.Abs(d * MathF.PI / 180 - gap)).First();
-        var points = new Vector3[7];
-        var path = new List<Vector3>();
-        var pointIndices = new int[7];
         // Six 1.432s movement windows must fit the configured role speed. Keep
         // headroom for turning and PR path-following, with every drop interval
         // at least 6m to avoid meteor chain explosions.
@@ -1597,23 +1803,31 @@ public class DragonsongP2Meteors : IDisposable
         if (legBudget.HasValue)
         {
             // Use the actual curved path length, not the start-to-tower chord.
-            float maxSpan = legBudget.Value * 6f / 18.2f * 180f / MathF.PI + 1;
+            float maxSpan = legBudget.Value * 6f / CorridorFloor * 180f / MathF.PI + 1;
             return [BuildCorridor(Math.Min(Math.Max(1, available), maxSpan))];
         }
         return spans.Distinct().Select(BuildCorridor).ToList();
 
         Plan BuildCorridor(float span)
         {
-            points = new Vector3[7];
-            path = new List<Vector3>();
-            pointIndices = new int[7];
+            // Select per runner, including the 240° partner of a 120° runner.
+            // Only fall back to the variable-radius contour if a chord is blocked.
+            if (target >= 150f)
+            {
+                var arc = CircularArc(startAngle + openingOffset * MathF.PI / 180f,
+                    span, target, hazards, legBudget);
+                if (arc != null) return arc;
+            }
+            var points = new Vector3[7];
+            var path = new List<Vector3>();
+            var pointIndices = new int[7];
             // Trace the outer safe corridor. Every sample follows the arena edge around
             // the actual fire and ice voidzones; if space is tight, stay at max radius.
             for (int sample = 0; sample <= (int)MathF.Floor(span * 2); sample++)
             {
                 float t = openingOffset + sample / 2f;
                 float angle = startAngle + t * MathF.PI / 180;
-                float radius = 18.2f;
+                float radius = CorridorFloor;
                 var u = new Vector2(MathF.Sin(angle), -MathF.Cos(angle));
                 foreach (var h in hazards)
                 {
@@ -1674,11 +1888,13 @@ public class DragonsongP2Meteors : IDisposable
         var first = openings.SelectMany(open => endings.SelectMany(end => Candidates(
             startTowers[0], startTowers[1], hazards, open, end, firstSpeed, firstFinalTower, firstAngle)))
             .Where(p => Distance(p.Points[0], startTowers[0]) <= 2.9f
+                && OpeningSpacingPenalty(p, startTowers[0], firstSpeed) == 0
                 && PairPlanSafe([p], hazards) && CadenceFits(p, firstSpeed)
                 && TerminalTransferFits(p, finalTower0, firstSpeed)).ToArray();
         var second = openings.SelectMany(open => endings.SelectMany(end => Candidates(
             startTowers[1], startTowers[0], hazards, open, end, secondSpeed, secondFinalTower, secondAngle)))
             .Where(p => Distance(p.Points[0], startTowers[1]) <= 2.9f
+                && OpeningSpacingPenalty(p, startTowers[1], secondSpeed) == 0
                 && PairPlanSafe([p], hazards) && CadenceFits(p, secondSpeed)
                 && TerminalTransferFits(p, finalTower1, secondSpeed)).ToArray();
         if (first.Length == 0 || second.Length == 0) return false;
@@ -1710,7 +1926,7 @@ public class DragonsongP2Meteors : IDisposable
             remainingArc = Math.Min(remainingArc, MathF.Tau - remainingArc);
             float remainingDistance = Math.Max(Distance(plan.Points[6], endTower), remainingArc * 19f);
             cadencePenalty += remainingDistance * 8f;
-            float transferBudget = NormalizePlanningSpeed(speed) * 3.5f;
+            float transferBudget = NormalizePlanningSpeed(speed) * TowerTransferWindowSeconds;
             if (remainingDistance > transferBudget)
                 cadencePenalty += 200f + (remainingDistance - transferBudget) * 40f;
             return cadencePenalty;
