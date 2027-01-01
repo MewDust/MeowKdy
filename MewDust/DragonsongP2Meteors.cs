@@ -15,19 +15,20 @@ using KodakkuAssist.Script;
 namespace MewDust.Dragonsong;
 
 [ScriptType(name: "龙诗P2 陨石落点", territorys: [968, 1112, 179],
-    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.3.7", author: "MewDust",
+    guid: "a3128a0e-14aa-4128-ac2e-61a5ed2b365b", version: "0.0.3.8", author: "MewDust",
     note: "",
-    updateInfo: "塔内预站位，按回放时序推进七颗陨石，确认末颗生成后提前回塔。")]
+    updateInfo: "120°、150° 路线与落点外移。接入可达鸭危险区、安全点和多点移动。")]
 public class DragonsongP2Meteors : IDisposable
 {
     private const string Prefix = "DSR_P2_Meteor_";
     private const string ManualPrefix = "DSR_P2_Mewys_";
-    private const string GreenMovePrefix = "PromeRotation.GreenMove.";
+    private const string LiveZones = Prefix + "Zones_";
+    private const string TestZones = ManualPrefix + "Zones_";
     private const int ManualLifetime = 7200000;
     // Draw API requires a positive lifetime. Own seventh 25577 removes the
     // completed meteor route; round reset / unload removes remaining drawings.
     private const int RouteLifetime = int.MaxValue;
-    private const string MewysHelp = "仅限忆罪宫（1112）、绝龙诗（968/地图758）或区域179/地图28、758。角度：120、150、180、210、240。/Mewys 120绘制陨石路线和终点塔；/Mewys move 120测试PR绿玩移动；/Mewys stop停止测试移动；/Mewys off清图并停止测试移动。";
+    private const string MewysHelp = "仅限忆罪宫（1112）、绝龙诗（968/地图758）或区域179/地图28、758。角度：120、150、180、210、240。/Mewys 120绘制陨石路线和终点塔；/Mewys move 120测试可达鸭移动；/Mewys stop停止测试移动；/Mewys off清图并停止测试移动。";
     private static readonly (int First, int Second)[] KarlinMeteorPairs =
     [
         (0, 3), (4, 7), (0, 1), (4, 5), (0, 2), (4, 6),
@@ -50,6 +51,7 @@ public class DragonsongP2Meteors : IDisposable
     private readonly HashSet<(ulong Target, ulong Source)> drops = new();
     private readonly HashSet<ulong> own25577Sources = new();
     private readonly Dictionary<ulong, int> completed = new();
+    private readonly Dictionary<string, (Hazard[] Hazards, Vector3 Offset)> registeredZones = new();
     private ScriptAccessory accessory;
     private long generation;
     private bool active, planned, pending;
@@ -66,58 +68,44 @@ public class DragonsongP2Meteors : IDisposable
     private bool secondTowerMovePending;
     private Vector3[] secondTowerTargets = Array.Empty<Vector3>();
     private Hazard[] routeHazards = Array.Empty<Hazard>();
-    private object greenMoveToPointSub, greenMoveClearQueueSub, greenMoveStopSub;
-    private MethodInfo greenMoveToPointInvoke, greenMoveClearQueueInvoke, greenMoveStopInvoke;
-    private object greenMoveAppendPointSub;
-    private MethodInfo greenMoveAppendPointInvoke;
-    private bool greenMoveActive, warnedGreenMove, greenMoveAborted, greenMoveTestActive;
+    private long moveSerial;
+    private Vector3[] lastLeg = Array.Empty<Vector3>();
+    private Vector3 lastLegStart;
+    private bool moveActive, moveAborted, moveTestActive;
     private bool manualDrawActive;
-    private long greenMoveTestGeneration;
-    private ulong greenMoveOwner;
-    private uint greenMoveTerritory, greenMoveMap;
+    private long moveTestGeneration;
+    private ulong moveOwner;
+    private uint moveTerritory, moveMap;
     private long nextMovementCheck;
 
+    // Keep the existing setting keys when upgrading from the earlier movement provider.
     private float EffectiveGreenMoveTolerance => float.IsFinite(GreenMoveTolerance)
-        && GreenMoveTolerance > 0f ? GreenMoveTolerance : 0.1f;
+        ? Math.Clamp(GreenMoveTolerance, 0.10f, 0.15f) : 0.10f;
 
-    [UserSetting("启用PR GreenMove自动移动")]
+    [UserSetting("启用可达鸭自动移动")]
     public bool EnableGreenMove { get; set; } = false;
 
-    [UserSetting("PR移动判定距离")]
+    [UserSetting("可达鸭到点距离（0.10～0.15 米）")]
     public float GreenMoveTolerance { get; set; } = 0.1f;
-
-    [UserSetting("PR移动速度倍率")]
-    public float GreenMoveSpeedMultiplier { get; set; } = 1.0f;
 
     private const float PlanningSpeed = 6f;
     private const float PartnerPlanningSpeed = 6f;
 
-    [UserSetting("PR移动忽略Y轴")]
-    public bool GreenMoveIgnoreY { get; set; } = true;
-
-    [UserSetting("PR移动前清空队列")]
-    public bool GreenMoveClearQueueBeforeMove { get; set; } = true;
-
-    [UserSetting("PR移动最大读条等待ms")]
-    public int GreenMoveMaxCastWaitMs { get; set; } = 2500;
-
-    [UserSetting("PR移动等待队列读条/滑步")]
-    public bool GreenMoveWaitForQueuedCast { get; set; } = true;
-
     public void Init(ScriptAccessory a)
     {
-        lock (gate) { accessory = a; disposed = false; Reset(a); a.Method.RemoveDraw("^" + ManualPrefix); RegisterTestInputs(a); }
+        lock (gate) { accessory = a; disposed = false; Reset(a); RegisterTestInputs(a); }
     }
 
     private void Reset(ScriptAccessory a)
     {
         generation++;
-        greenMoveTestGeneration++;
-        if (greenMoveActive) GreenMoveStopAndClear(a);
-        greenMoveTestActive = false;
+        moveTestGeneration++;
+        StopMovement(a);
+        ClearZones(a, LiveZones);
+        ClearZones(a, TestZones);
+        moveTestActive = false;
         manualDrawActive = false;
-        greenMoveAborted = false;
-        if (!greenMoveActive) warnedGreenMove = false;
+        moveAborted = false;
         active = planned = pending = own29564Received = meteorMoveStarted = meteorMoveEnabled = false;
         towerHitTick = 0;
         runOwner = 0;
@@ -139,7 +127,7 @@ public class DragonsongP2Meteors : IDisposable
         lock (gate) { Reset(a); active = true; }
     }
 
-    [ScriptMethod(name: "团灭后清除陨石绘制并停止PR移动", eventType: EventTypeEnum.Director,
+    [ScriptMethod(name: "团灭后清除陨石绘制并停止可达鸭移动", eventType: EventTypeEnum.Director,
         eventCondition: ["Command:40000005"], userControl: false)]
     public void OnPartyWipe(Event e, ScriptAccessory a)
     {
@@ -147,7 +135,7 @@ public class DragonsongP2Meteors : IDisposable
         {
             // Director.Wipe is the authoritative duty-wide reset. Reset bumps
             // the generation, cancels delayed meteor callbacks, removes every
-            // drawing owned by this script, and stops/clears an active GreenMove
+            // drawing owned by this script, and stops/clears an active MoveTo
             // queue before the next pull.
             Reset(a);
         }
@@ -165,7 +153,7 @@ public class DragonsongP2Meteors : IDisposable
             clientState = service?.GetProperty("ClientState", BindingFlags.Static | BindingFlags.Public)?.GetValue(null) as IClientState;
             if (clientState != null) clientState.TerritoryChanged += OnTestTerritoryChanged;
             movementFramework = service?.GetProperty("Framework", BindingFlags.Static | BindingFlags.Public)?.GetValue(null) as IFramework;
-            if (movementFramework != null) movementFramework.Update += CheckGreenMoveOwner;
+            if (movementFramework != null) movementFramework.Update += CheckMovementOwner;
             commandInfo = new CommandInfo((command, args) => RunMewys(args))
             {
                 HelpMessage = MewysHelp,
@@ -196,7 +184,7 @@ public class DragonsongP2Meteors : IDisposable
         commands = null;
         if (clientState != null) clientState.TerritoryChanged -= OnTestTerritoryChanged;
         clientState = null;
-        if (movementFramework != null) movementFramework.Update -= CheckGreenMoveOwner;
+        if (movementFramework != null) movementFramework.Update -= CheckMovementOwner;
         movementFramework = null;
         if (ownsTestIpc) testIpc?.UnregisterAction();
         ownsTestIpc = false;
@@ -216,21 +204,26 @@ public class DragonsongP2Meteors : IDisposable
     {
         lock (gate)
         {
-            if (greenMoveTestActive && accessory != null) StopMewysGreenMove(accessory);
+            if (moveTestActive && accessory != null) StopMewysMovement(accessory);
             if (active && accessory != null) Reset(accessory);
-            if (accessory != null && greenMoveActive)
+            if (accessory != null && moveActive)
             {
-                greenMoveAborted = true;
-                GreenMoveStopAndClear(accessory);
+                moveAborted = true;
+                StopMovement(accessory);
             }
             // Even another allowed scene has different coordinates. Never carry
             // an old test route into it.
-            accessory?.Method.RemoveDraw("^" + ManualPrefix);
+            if (accessory != null)
+            {
+                ClearZones(accessory, TestZones);
+                ClearZones(accessory, LiveZones);
+                accessory.Method.RemoveDraw("^" + ManualPrefix);
+            }
             manualDrawActive = false;
         }
     }
 
-    private void CheckGreenMoveOwner(IFramework framework)
+    private void CheckMovementOwner(IFramework framework)
     {
         lock (gate)
         {
@@ -239,25 +232,25 @@ public class DragonsongP2Meteors : IDisposable
             if (player?.IsDead == true)
             {
                 // Death is the reliable local wipe signal available to the
-                // script. Reset also stops GreenMove and clears its queue.
-                if (active || planned || greenMoveActive || greenMoveTestActive
+                // script. Reset also stops MoveTo and clears its queue.
+                if (active || planned || moveActive || moveTestActive
                     || secondTowerMovePending || manualDrawActive || own25577Count > 0)
                     Reset(accessory);
                 return;
             }
             RefreshProductionViewpointDraws(accessory);
-            if (!greenMoveActive) return;
+            if (!moveActive) return;
             long now = Environment.TickCount64;
             if (now < nextMovementCheck) return;
             nextMovementCheck = now + 100;
-            var movingPlayer = accessory.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == greenMoveOwner);
+            var movingPlayer = accessory.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == moveOwner);
             bool sceneChanged = clientState != null
-                && (clientState.TerritoryType != greenMoveTerritory || clientState.MapId != greenMoveMap);
-            if (!disposed && EnableGreenMove && !greenMoveAborted && !sceneChanged
-                && accessory.Data.Me == greenMoveOwner && movingPlayer != null && !movingPlayer.IsDead) return;
-            greenMoveAborted = true;
-            if (greenMoveTestActive) StopMewysGreenMove(accessory);
-            else GreenMoveStopAndClear(accessory);
+                && (clientState.TerritoryType != moveTerritory || clientState.MapId != moveMap);
+            if (!disposed && EnableGreenMove && !moveAborted && !sceneChanged
+                && accessory.Data.Me == moveOwner && movingPlayer != null && !movingPlayer.IsDead) return;
+            moveAborted = true;
+            if (moveTestActive) StopMewysMovement(accessory);
+            else StopMovement(accessory);
         }
     }
 
@@ -304,10 +297,13 @@ public class DragonsongP2Meteors : IDisposable
         lock (gate)
         {
             if (disposed || accessory == null) return;
+            var request = input;
+            long stamp = generation;
+            if (PostToFramework(() => { if (stamp == generation) RunMewys(request); })) return;
             var args = (input ?? string.Empty).Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
             if (args.Length == 1 && args[0].Equals("stop", StringComparison.OrdinalIgnoreCase))
             {
-                StopMewysGreenMove(accessory);
+                StopMewysMovement(accessory);
                 return;
             }
             bool moveTest = args.Length > 0 && args[0].Equals("move", StringComparison.OrdinalIgnoreCase);
@@ -319,9 +315,10 @@ public class DragonsongP2Meteors : IDisposable
             }
             if (off && !moveTest)
             {
+                ClearZones(accessory, TestZones);
                 accessory.Method.RemoveDraw("^" + ManualPrefix);
                 manualDrawActive = false;
-                if (greenMoveTestActive) StopMewysGreenMove(accessory);
+                if (moveTestActive) StopMewysMovement(accessory);
                 return;
             }
             if (off) { accessory.Log.Error(MewysHelp); return; }
@@ -332,27 +329,28 @@ public class DragonsongP2Meteors : IDisposable
             }
             if (moveTest)
             {
-                StartMewysGreenMoveTest(accessory, degrees);
+                StartMewysMovementTest(accessory, degrees);
                 return;
             }
-            if (greenMoveTestActive) StopMewysGreenMove(accessory);
+            if (moveTestActive) StopMewysMovement(accessory);
+            ClearZones(accessory, TestZones);
             accessory.Method.RemoveDraw("^" + ManualPrefix);
             manualDrawActive = false;
             DrawManualMewys(accessory, degrees);
         }
     }
 
-    private void StartMewysGreenMoveTest(ScriptAccessory a, int degrees)
+    private void StartMewysMovementTest(ScriptAccessory a, int degrees)
     {
         if (!EnableGreenMove)
         {
-            a.Log.Error("PR绿玩移动测试未启动：请先启用“启用PR GreenMove自动移动”。");
+            a.Log.Error("可达鸭移动测试未启动：请先启用“启用可达鸭自动移动”。");
             return;
         }
-        if (greenMoveTestActive) StopMewysGreenMove(a);
-        if (active || planned || greenMoveActive)
+        if (moveTestActive) StopMewysMovement(a);
+        if (active || planned || moveActive)
         {
-            a.Log.Error("PR绿玩移动测试未启动：当前已有陨石移动任务，请先完成或停止当前任务。");
+            a.Log.Error("可达鸭移动测试未启动：当前已有陨石移动任务，请先完成或停止当前任务。");
             return;
         }
 
@@ -360,37 +358,57 @@ public class DragonsongP2Meteors : IDisposable
         var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == me);
         if (player == null)
         {
-            a.Log.Error("PR绿玩移动测试未启动：无法读取当前玩家坐标。");
+            a.Log.Error("可达鸭移动测试未启动：无法读取当前玩家坐标。");
             return;
         }
 
-        accessory.Method.RemoveDraw("^" + ManualPrefix);
+        ClearZones(a, TestZones);
+        manualDrawActive = false;
+        a.Method.RemoveDraw("^" + ManualPrefix);
         var offset = MewysSceneOffset(clientState?.TerritoryType ?? 0, clientState?.MapId ?? 0);
         var local = player.Position - offset;
         var hazards = CreateTestHazards(degrees);
         if (player.IsDead || !Safe(local, hazards))
         {
-            a.Log.Error("PR绿玩移动测试未启动：请存活并站在模拟场地的冰火外侧安全走廊。");
+            a.Log.Error("可达鸭移动测试未启动：请存活并站在模拟场地的冰火外侧安全走廊。");
             return;
         }
         if (!TryPlanMewysPair(degrees, hazards, out var pair,
                 out var moveTestTowers, out var moveTestTargets, out var samplePair, out bool reference))
         {
-            a.Log.Error("PR绿玩移动测试未启动：所有Karlin示例塔位都无法满足陨石间距、危险区、移动速度或回塔时间。");
+            a.Log.Error("可达鸭移动测试未启动：所有Karlin示例塔位都无法满足陨石间距、危险区、移动速度或回塔时间。");
             return;
         }
         if (!HasMewysComplementaryAngles(pair, degrees))
         {
-            a.Log.Error($"PR绿玩移动测试未启动：测试路线角度不匹配，期望{degrees}°和{360 - degrees}°。");
+            a.Log.Error($"可达鸭移动测试未启动：测试路线角度不匹配，期望{degrees}°和{360 - degrees}°。");
             return;
         }
 
         if (!TryOpeningRoute(local, pair[0].Points[0], hazards, out var opening))
         {
-            a.Log.Error("PR绿玩移动测试未启动：当前站位到起点没有安全路径。");
+            a.Log.Error("可达鸭移动测试未启动：当前站位到起点没有安全路径。");
             return;
         }
 
+        // A single preview also works in ARR playback, where the player's recorded
+        // position cannot advance through a polling-based sequence of destinations.
+        var testRoute = new List<Vector3>(opening);
+        for (int i = 1; i < 7; i++)
+        {
+            if (!TryBuildMovementWaypoints(pair[0], i - 1, i, hazards, out var leg))
+            {
+                a.Log.Error("测试折线未通过冰火和场界检查。");
+                return;
+            }
+            testRoute.AddRange(leg);
+        }
+        RegisterZones(a, TestZones, hazards, offset);
+        if (pair[0].Points.Any(p => !ConfirmDestination(a, TestZones, p + offset, offset, hazards.Length)))
+        {
+            ClearZones(a, TestZones);
+            return;
+        }
         for (int i = 0; i < hazards.Length; i++)
         {
             var dp = a.Data.GetDefaultDrawProperties();
@@ -412,70 +430,48 @@ public class DragonsongP2Meteors : IDisposable
         manualDrawActive = true;
 
         // Test movement has a separate token; Begin/Reset/stop invalidates every pending check.
-        greenMoveTestActive = true;
-        long token = ++greenMoveTestGeneration;
-        greenMoveAborted = false;
-        warnedGreenMove = false;
-        for (int i = 0; i < opening.Length; i++)
+        moveTestActive = true;
+        long token = ++moveTestGeneration;
+        moveAborted = false;
+        if (!MovePath(a, testRoute.Select(p => p + offset).ToArray()))
         {
-            if (!GreenMoveToPoint(opening[i] + offset, a, i == 0 && GreenMoveClearQueueBeforeMove))
-            {
-                StopMewysGreenMove(a);
-                return;
-            }
+            StopMewysMovement(a);
+            return;
         }
-        a.Method.RunDelayed(100, () => PollMewysGreenMove(a, pair[0], hazards, offset, me, token, 0, 0));
-        a.Method.SendChat($"/e PR测试移动已启动（{(reference ? "参考路线" : "严格路线")}），Karlin点名{samplePair.First}/{samplePair.Second}，青色{pair[0].Degrees:F0}°、橙色{pair[1].Degrees:F0}°。/Mewys stop可立即停止。");
+        a.Method.RunDelayed(250, () => PollTestRoute(a, me, token, 0));
+        a.Method.SendChat($"/e 可达鸭测试移动已启动（{(reference ? "参考路线" : "严格路线")}），Karlin点名{samplePair.First}/{samplePair.Second}，青色{pair[0].Degrees:F0}°、橙色{pair[1].Degrees:F0}°。/Mewys stop可立即停止。");
     }
 
-    private void PollMewysGreenMove(ScriptAccessory a, Plan plan, Hazard[] hazards, Vector3 offset,
-        ulong playerId, long token, int targetIndex, int checks)
+    private void PollTestRoute(ScriptAccessory a, ulong playerId, long token, int checks)
     {
         lock (gate)
         {
-            if (disposed || !greenMoveTestActive || token != greenMoveTestGeneration) return;
+            if (disposed || !moveTestActive || token != moveTestGeneration) return;
+            if (PostToFramework(() => PollTestRoute(a, playerId, token, checks))) return;
             var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == playerId);
-            if (!EnableGreenMove || greenMoveAborted || a.Data.Me != playerId || player == null || player.IsDead
+            if (!EnableGreenMove || moveAborted || a.Data.Me != playerId || player == null || player.IsDead
                 || !IsMewysLocation(clientState?.TerritoryType ?? 0, clientState?.MapId ?? 0))
             {
-                StopMewysGreenMove(a);
+                StopMewysMovement(a);
                 return;
             }
-            var destination = plan.Points[targetIndex] + offset;
-            float arrivalDistance = GreenMoveIgnoreY ? Distance(player.Position, destination) : Vector3.Distance(player.Position, destination);
-            if (arrivalDistance > EffectiveGreenMoveTolerance)
+            if (!a.Method.IsMoving())
             {
-                if (checks >= 100)
-                {
-                    a.Method.SendChat("/e PR测试移动到点超时，已停止并清队列。");
-                    StopMewysGreenMove(a);
-                }
-                else a.Method.RunDelayed(100, () => PollMewysGreenMove(a, plan, hazards, offset, playerId, token, targetIndex, checks + 1));
+                StopMewysMovement(a, removeDraw: false);
                 return;
             }
-            if (targetIndex == 6)
-            {
-                StopMewysGreenMove(a, removeDraw: false);
-                a.Method.SendChat("/e PR七点测试移动完成；/Mewys off清图。");
-                return;
-            }
-            if (!GreenMoveAlongPlannedLeg(a, plan, targetIndex, targetIndex + 1, hazards, offset))
-            {
-                a.Method.SendChat("/e PR测试折线提交失败，已停止并清队列。");
-                StopMewysGreenMove(a);
-                return;
-            }
-            // Simulate one drop interval, then wait for arrival before advancing.
-            a.Method.RunDelayed(1450, () => PollMewysGreenMove(a, plan, hazards, offset, playerId, token, targetIndex + 1, 0));
+            if (checks >= 120) { StopMewysMovement(a); return; }
+            a.Method.RunDelayed(250, () => PollTestRoute(a, playerId, token, checks + 1));
         }
     }
 
-    private void StopMewysGreenMove(ScriptAccessory a, bool removeDraw = true)
+    private void StopMewysMovement(ScriptAccessory a, bool removeDraw = true)
     {
-        if (!greenMoveTestActive) return;
-        greenMoveTestGeneration++;
-        if (greenMoveTestActive) GreenMoveStopAndClear(a, force: true);
-        greenMoveTestActive = false;
+        if (!moveTestActive) return;
+        moveTestGeneration++;
+        StopMovement(a);
+        ClearZones(a, TestZones);
+        moveTestActive = false;
         if (removeDraw) a.Method.RemoveDraw("^" + ManualPrefix + "MoveTest_");
         if (removeDraw) manualDrawActive = false;
     }
@@ -566,6 +562,7 @@ public class DragonsongP2Meteors : IDisposable
             a.Log.Error("Mewys测试规划失败：所有Karlin示例塔位都无法满足陨石间距、危险区、移动速度或回塔时间。");
             return;
         }
+        RegisterZones(a, TestZones, hazards, sceneOffset);
         for (int i = 0; i < hazards.Length; i++)
         {
             var dp = a.Data.GetDefaultDrawProperties();
@@ -739,7 +736,7 @@ public class DragonsongP2Meteors : IDisposable
                 runOwner = e.TargetId;
                 towerHitTick = received;
                 own29564Received = true;
-                TryStartProductionGreenMove(a);
+                TryStartProductionMovement(a);
             }
             if (planned) return;
             int slot = TowerSlot(e.SourcePosition);
@@ -810,6 +807,7 @@ public class DragonsongP2Meteors : IDisposable
             plans = pair;
             runnerIds = ids;
             routeHazards = hazards;
+            RegisterZones(a, LiveZones, hazards, Vector3.Zero);
             secondTowerTargets = plannedTowers;
             planned = true;
             lastDrawViewpoint = a.Data.Me;
@@ -827,9 +825,7 @@ public class DragonsongP2Meteors : IDisposable
             var allPoints = pair.SelectMany(p => p.Points).ToArray();
             bool closeComets = Enumerable.Range(0, allPoints.Length).Any(i =>
                 Enumerable.Range(0, i).Any(j => Distance(allPoints[i], allPoints[j]) < MeteorMinimumSeparation));
-            float ownSpeed = NormalizePlanningSpeed(PlanningSpeed);
-            if (EnableGreenMove && float.IsFinite(GreenMoveSpeedMultiplier) && GreenMoveSpeedMultiplier > 0)
-                ownSpeed *= Math.Clamp(GreenMoveSpeedMultiplier, 0.5f, 1.5f);
+            float ownSpeed = PlanningSpeed;
             float partnerSpeed = NormalizePlanningSpeed(PartnerPlanningSpeed);
             int speedOwner = ownRunner == 1 ? 1 : 0;
             bool cadenceUnsafe = !CadenceFits(pair[0], speedOwner == 0 ? ownSpeed : partnerSpeed)
@@ -842,17 +838,19 @@ public class DragonsongP2Meteors : IDisposable
                 a.Log.Error($"陨石参考路线，末点距终点塔 {terminal0:F1}/{terminal1:F1} 米。"
                     + (closeComets ? "点距不足6米。" : "") + (cadenceUnsafe ? "存在超出移动预算的路段。" : "")
                     + (hazardOverlap ? "落点进入危险区。" : "")
-                    + (EnableGreenMove ? "PR将按参考点移动，请留意实际落石和进塔时间。" : "PR开关已关闭。"));
+                    + (EnableGreenMove ? "可达鸭将按参考点移动，请留意实际落石和进塔时间。" : "自动移动开关已关闭。"));
             }
             // Preposition stays inside the opening tower. Only own 29564 starts the clock.
             TryStartOpeningPreposition(a);
-            TryStartProductionGreenMove(a);
+            TryStartProductionMovement(a);
         }
     }
 
     private void TryStartOpeningPreposition(ScriptAccessory a)
     {
-        if (!EnableGreenMove || own29564Received || greenMoveActive || greenMoveAborted || !planned) return;
+        if (!EnableGreenMove || own29564Received || moveActive || moveAborted || !planned) return;
+        long token = generation;
+        if (PostToFramework(() => { if (generation == token) TryStartOpeningPreposition(a); })) return;
         ulong me = a.Data.Me;
         int runner = Array.IndexOf(runnerIds, me);
         if (runner < 0 || !actualStartTowers.TryGetValue(me, out var tower)) return;
@@ -905,10 +903,10 @@ public class DragonsongP2Meteors : IDisposable
         return route.Length > 0;
     }
 
-    private void TryStartProductionGreenMove(ScriptAccessory a)
+    private void TryStartProductionMovement(ScriptAccessory a)
     {
         if (!own29564Received || !planned || own25577Count != 0 || meteorMoveStarted
-            || greenMoveAborted || runOwner != a.Data.Me) return;
+            || moveAborted || runOwner != a.Data.Me) return;
         int runner = Array.IndexOf(runnerIds, runOwner);
         if (runner < 0) return;
         meteorMoveStarted = true;
@@ -941,7 +939,7 @@ public class DragonsongP2Meteors : IDisposable
             {
                 if (disposed || token != generation || !meteorMoveStarted || runOwner != owner
                     || secondTowerMovePending || guideStage >= leg) return;
-                if (a.Data.Me != owner || !EnableGreenMove || greenMoveAborted) meteorMoveEnabled = false;
+                if (a.Data.Me != owner || !EnableGreenMove || moveAborted) meteorMoveEnabled = false;
                 long remaining = due - Environment.TickCount64;
                 if (remaining > 0) { a.Method.RunDelayed((int)remaining, Advance); return; }
                 guideStage = leg;
@@ -955,17 +953,18 @@ public class DragonsongP2Meteors : IDisposable
     private void QueueStageRoute(ScriptAccessory a, Vector3[] route, int stage)
     {
         bool opening = submittedMeteorStage < 0;
-        for (int i = 0; i < route.Length; i++)
-            if (!GreenMoveToPoint(route[i], a, i == 0 && (!opening || GreenMoveClearQueueBeforeMove))) return;
+        if (!ConfirmDestination(a, LiveZones, route[^1], Vector3.Zero, routeHazards.Length)
+            || !MovePath(a, route)) return;
         submittedMeteorStage = stage;
-        if (opening) a.Method.TextInfo("绿玩移动已接管陨石路线", 2500);
+        if (opening) a.Method.TextInfo("可达鸭移动已接管陨石路线", 2500);
     }
 
     private void SubmitMeteorStage(ScriptAccessory a, ulong owner, long token, int stage)
     {
         if (disposed || token != generation || !meteorMoveStarted || !EnableGreenMove
-            || greenMoveAborted || runOwner != owner || a.Data.Me != owner || guideStage != stage
+            || moveAborted || runOwner != owner || a.Data.Me != owner || guideStage != stage
             || submittedMeteorStage >= stage || secondTowerMovePending) return;
+        if (PostToFramework(() => SubmitMeteorStage(a, owner, token, stage))) return;
         int runner = Array.IndexOf(runnerIds, owner);
         if (runner < 0) return;
         var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == owner);
@@ -973,20 +972,21 @@ public class DragonsongP2Meteors : IDisposable
         var plan = plans[runner];
         if (player != null)
         {
-            if (stage > 0 && greenMoveActive && submittedMeteorStage == stage - 1
-                && GreenMoveAlongPlannedLeg(a, plan, stage - 1, stage))
+            if (stage > 0)
             {
-                submittedMeteorStage = stage;
-                return;
+                if (TryContinueLeg(player.Position, plan, stage, out var leg))
+                {
+                    QueueStageRoute(a, leg, stage);
+                    return;
+                }
             }
-            if (greenMoveAborted) return;
             if (stage == 0 && TryInsideTower(player.Position, plan.Points[0], actualStartTowers[owner],
                     routeHazards, out var inside))
             {
                 QueueStageRoute(a, inside, stage);
                 return;
             }
-            if (TryBuildSafeRoute(player.Position, plan.Points[stage], routeHazards, out var route))
+            if (stage == 0 && TryBuildSafeRoute(player.Position, plan.Points[stage], routeHazards, out var route))
             {
                 QueueStageRoute(a, route, stage);
                 return;
@@ -1100,7 +1100,7 @@ public class DragonsongP2Meteors : IDisposable
         lock (gate)
         {
             if (!active || !planned || e.SourceId == 0 || !completed.ContainsKey(e.TargetId)) return;
-            // Track viewpoint drawing progress separately from the timed PR queue.
+            // Track viewpoint drawing progress separately from the timed MoveTo queue.
             if (!drops.Add((e.TargetId, e.SourceId))) return;
             completed[e.TargetId] = Math.Min(7, completed[e.TargetId] + 1);
             if (completed[e.TargetId] == 7 && e.TargetId == a.Data.Me)
@@ -1112,13 +1112,13 @@ public class DragonsongP2Meteors : IDisposable
         }
     }
 
-    // Both the visible line and GreenMove use the same chords of at most 2°.
+    // Both the visible line and MoveTo use the same chords of at most 2°.
     private const int CorridorStride = 4;
     private static int NextCorridorIndex(Plan plan, int cursor, int end, Hazard[] hazards)
     {
         int next = Math.Min(cursor + CorridorStride, end);
         // A 2° chord can bridge the bottom of a 120° turn. Keep the
-        // radial minimum in both the rendered polyline and the PR queue.
+        // radial minimum in both the rendered polyline and the MoveTo queue.
         if (plan.Degrees == 120)
         {
             var center = new Vector3(100, 0, 100);
@@ -1132,27 +1132,69 @@ public class DragonsongP2Meteors : IDisposable
         return SegmentSafe(plan.Path[cursor], plan.Path[next], hazards) ? next : cursor + 1;
     }
 
-    private bool GreenMoveAlongPlannedLeg(ScriptAccessory a, Plan plan, int fromMeteor, int toMeteor,
-        Hazard[] hazards = null, Vector3 offset = default)
+    // MoveTo replaces the entire queue. Rejoin the unwalked part of the last
+    // segment if the scheduled handoff precedes arrival at its drop.
+    private bool TryContinueLeg(Vector3 position, Plan plan, int stage, out Vector3[] route)
     {
-        var obstacles = hazards ?? routeHazards;
-        if (!TryBuildMovementWaypoints(plan, fromMeteor, toMeteor, obstacles, out var waypoints)
-            || waypoints.Length == 0) return false;
-        var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == a.Data.Me);
-        if (player == null || player.IsDead) return false;
-        // A delayed opening can still be queued when the first leg is due.
-        // Replace that pending target only if the next drawn chord is safe
-        // from the actual position. Never send Stop between meteor stages.
-        bool replaceOpening = plan.Degrees == 120 && fromMeteor == 0
-            && Distance(player.Position - offset, plan.Points[0]) > 0.15f
-            && SegmentSafe(player.Position - offset, waypoints[0], obstacles);
-        bool firstWaypoint = true;
-        foreach (var waypoint in waypoints)
+        route = Array.Empty<Vector3>();
+        if (!TryBuildMovementWaypoints(plan, stage - 1, stage, routeHazards, out var leg)) return false;
+        var previous = plan.Points[stage - 1];
+        if (Distance(position, previous) <= EffectiveGreenMoveTolerance
+            && SegmentSafe(position, leg[0], routeHazards))
         {
-            if (!GreenMoveToPoint(waypoint + offset, a, clearQueue: firstWaypoint && replaceOpening,
-                    waitForQueuedCast: firstWaypoint && GreenMoveWaitForQueuedCast)) return false;
-            firstWaypoint = false;
+            route = leg;
+            return true;
         }
+        if (lastLeg.Length > 0 && submittedMeteorStage == stage - 1)
+        {
+            // MoveTo replaces the current queue. Project the live position onto
+            // each still-usable chord and resume from its closest safe point so
+            // a handoff cannot cut across an ice/fire circle or rewind to a
+            // previous meteor. Every queued chord is checked before submission.
+            float bestLength = float.PositiveInfinity;
+            List<Vector3> best = null;
+            for (int i = 0; i < lastLeg.Length; i++)
+            {
+                Vector3 from = i == 0 ? lastLegStart : lastLeg[i - 1];
+                Vector3 to = lastLeg[i];
+                var delta = to - from;
+                delta.Y = 0;
+                float denominator = delta.LengthSquared();
+                float fraction = denominator < 1e-6f ? 1f
+                    : Math.Clamp(Vector3.Dot(position - from, delta) / denominator, 0f, 1f);
+                var join = from + fraction * delta;
+                if (!SegmentSafe(position, join, routeHazards)) continue;
+
+                var candidate = new List<Vector3>();
+                if (Distance(position, join) > 0.025f) candidate.Add(join);
+                for (int j = i; j < lastLeg.Length; j++)
+                    if (candidate.Count == 0 || Distance(candidate[^1], lastLeg[j]) > 0.025f)
+                        candidate.Add(lastLeg[j]);
+                foreach (var point in leg)
+                    if (candidate.Count == 0 || Distance(candidate[^1], point) > 0.025f)
+                        candidate.Add(point);
+
+                var cursor = position;
+                bool safe = true;
+                float length = 0;
+                foreach (var point in candidate)
+                {
+                    if (!SegmentSafe(cursor, point, routeHazards)) { safe = false; break; }
+                    length += Distance(cursor, point);
+                    cursor = point;
+                }
+                if (!safe || candidate.Count == 0 || length >= bestLength) continue;
+                bestLength = length;
+                best = candidate;
+            }
+            if (best != null)
+            {
+                route = best.ToArray();
+                return true;
+            }
+        }
+        if (!TryBuildSafeRoute(position, previous, routeHazards, out var reconnect)) return false;
+        route = [.. reconnect, .. leg];
         return true;
     }
 
@@ -1267,7 +1309,7 @@ public class DragonsongP2Meteors : IDisposable
     private bool TryTransferWithTolerance(Vector3 start, Vector3 tower, Hazard[] hazards,
         float budget, out Vector3[] route)
     {
-        // PR may turn up to its arrival tolerance before the waypoint.
+        // MoveTo may turn up to its arrival tolerance before the waypoint.
         // Prefer a buffered corner if doing so still gets us to the tower in time.
         float extra = Math.Min(EffectiveGreenMoveTolerance, 0.15f);
         var buffered = hazards.Select(h => new Hazard(h.Center,
@@ -1289,20 +1331,23 @@ public class DragonsongP2Meteors : IDisposable
         var target = secondTowerTargets[runner];
         DrawSecondTower(a, me, target);
         secondTowerMovePending = true;
-        if (!EnableGreenMove || !meteorMoveEnabled || greenMoveAborted || !own29564Received || runOwner != me) return;
+        if (!EnableGreenMove || !meteorMoveEnabled || moveAborted || !own29564Received || runOwner != me) return;
         TryTransfer(a, me, target, generation, Environment.TickCount64);
     }
 
     private void TryTransfer(ScriptAccessory a, ulong owner, Vector3 tower, long token, long started)
     {
         if (disposed || generation != token || !secondTowerMovePending || !EnableGreenMove
-            || greenMoveAborted || a.Data.Me != owner || runOwner != owner) return;
+            || moveAborted || a.Data.Me != owner || runOwner != owner) return;
+        if (PostToFramework(() => TryTransfer(a, owner, tower, token, started))) return;
         var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == owner);
         if (player?.IsDead == true) { Reset(a); return; }
         var hazards = CurrentHazards(a);
+        RegisterZones(a, LiveZones, hazards, Vector3.Zero);
         float seconds = Math.Max(0, TowerTransferWindowSeconds - NetworkReserveSeconds - (Environment.TickCount64 - started) / 1000f);
-        if (player == null || !TryTransferWithTolerance(player.Position, tower, hazards,
-                EffectiveOwnPlanningSpeed() * seconds, out var route))
+        float budget = EffectiveOwnPlanningSpeed() * seconds;
+        if (player == null || !TryTransferWithTolerance(player.Position, tower, hazards, budget, out var route)
+            || !ConfirmTowerEntry(a, player.Position, tower, hazards, budget, route))
         {
             // Never cross a live hazard to force a transfer. A despawn or an
             // updated position can open the path before the tower resolves.
@@ -1314,8 +1359,7 @@ public class DragonsongP2Meteors : IDisposable
         }
 
         // The three-second budget chooses the goal. It never cancels movement.
-        for (int i = 0; i < route.Length; i++)
-            if (!GreenMoveToPoint(route[i], a, clearQueue: i == 0, waitForQueuedCast: false)) return;
+        MovePath(a, route);
     }
 
     [ScriptMethod(name: "本人第二轮塔结算后停止移动", eventType: EventTypeEnum.ActionEffect,
@@ -1330,9 +1374,9 @@ public class DragonsongP2Meteors : IDisposable
             active = planned = meteorMoveStarted = secondTowerMovePending = false;
             generation++;
             a.Method.RemoveDraw("^" + Prefix);
-            // Failed Stop IPC remains active for the watchdog to retry.
-            greenMoveAborted = true;
-            GreenMoveStopAndClear(a, force: greenMoveActive);
+            moveAborted = true;
+            StopMovement(a);
+            ClearZones(a, LiveZones);
         }
     }
 
@@ -1422,130 +1466,130 @@ public class DragonsongP2Meteors : IDisposable
         return route.Length > 0 && Distance(route[^1], destination) <= entryRadius + 0.001f;
     }
 
-    private bool GreenMoveToPoint(Vector3 target, ScriptAccessory a, bool clearQueue, bool? waitForQueuedCast = null)
+    // GetSafePoint / MoveTo / StopMove can wait for the framework thread.
+    // Do not block on them while holding gate on a worker thread.
+    private bool PostToFramework(Action action)
     {
-        if (!EnableGreenMove || greenMoveAborted || disposed) return false;
-        if (!float.IsFinite(target.X) || !float.IsFinite(target.Y) || !float.IsFinite(target.Z)) return false;
+        var framework = movementFramework;
+        if (framework == null || framework.IsInFrameworkUpdateThread) return false;
+        _ = framework.RunOnFrameworkThread(() =>
+        {
+            lock (gate)
+            {
+                if (!disposed) action();
+            }
+        });
+        return true;
+    }
+
+    private void ClearZones(ScriptAccessory a, string prefix)
+    {
+        a.Method.RemoveDangerZone("^" + prefix);
+        registeredZones.Remove(prefix);
+    }
+
+    private void RegisterZones(ScriptAccessory a, string prefix, Hazard[] hazards, Vector3 offset)
+    {
+        if (registeredZones.TryGetValue(prefix, out var current)
+            && current.Offset == offset && current.Hazards.SequenceEqual(hazards)) return;
+        ClearZones(a, prefix);
+        for (int i = 0; i < hazards.Length; i++)
+        {
+            var dp = a.Data.GetDefaultDrawProperties();
+            dp.Name = prefix + i;
+            dp.Position = hazards[i].Center + offset;
+            dp.Scale = new Vector2(hazards[i].Radius);
+            dp.DestoryAt = prefix == TestZones ? ManualLifetime : RouteLifetime;
+            a.Method.SendDangerZone(DrawTypeEnum.Circle, dp);
+        }
+        registeredZones[prefix] = (hazards.ToArray(), offset);
+    }
+
+    private static SafePointResult QuerySafePoint(ScriptAccessory a, string prefix, Vector3 point, Vector3 offset)
+    {
+        // KDY expands hazards AND shrinks the arena by Margin.
+        return a.Method.GetSafePoint("^" + prefix, new SafePointOptions
+        {
+            From = point, Margin = Margin, Hysteresis = 0, AllScripts = false,
+            Arena = SafeArena.Circle(new Vector3(100, 0, 100) + offset, Boundary + Margin)
+        });
+    }
+
+    private static bool ConfirmDestination(ScriptAccessory a, string prefix, Vector3 point, Vector3 offset, int expected)
+    {
+        // A nearest safe point is not necessarily a valid meteor. Moving just
+        // one drop would invalidate spacing, so require the planned point itself.
+        var result = QuerySafePoint(a, prefix, point, offset);
+        if (result.HazardCount == expected && result.Found && result.AlreadySafe) return true;
+        a.Log.Error($"可达鸭未确认陨石落点安全，危险区 {result.HazardCount}/{expected}。");
+        return false;
+    }
+
+    private static bool ConfirmTowerEntry(ScriptAccessory a, Vector3 from, Vector3 tower,
+        Hazard[] hazards, float budget, Vector3[] route)
+    {
+        if (route.Length == 0) return false;
+        var result = QuerySafePoint(a, LiveZones, route[^1], Vector3.Zero);
+        if (result.HazardCount != hazards.Length || result.Point is not Vector3 entry
+            || Distance(entry, tower) > TowerEntryRadius + 0.001f) return false;
+        if (!result.AlreadySafe)
+        {
+            // Only the tower allows a different endpoint. Keep its reachability,
+            // approach segment and remaining time checked after correction.
+            var previous = route.Length == 1 ? from : route[^2];
+            if (!SegmentSafe(previous, entry, hazards)) return false;
+            route[^1] = entry;
+            if (PolylineLength(from, route) > budget) return false;
+        }
+        return true;
+    }
+
+    private bool MovePath(ScriptAccessory a, Vector3[] points)
+    {
+        if (disposed || !EnableGreenMove || moveAborted || points.Length == 0
+            || points.Any(p => !float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z))) return false;
         var player = a.Data.Objects.FirstOrDefault(o => o != null && o.GameObjectId == a.Data.Me);
-        if (player == null || player.IsDead) return false;
-        if (greenMoveActive && greenMoveOwner != a.Data.Me) return false;
+        if (player == null || player.IsDead || (moveActive && moveOwner != a.Data.Me)) return false;
         try
         {
-            // MoveToPoint REPLACES PR's route. AppendPoint preserves every bend
-            // already submitted, even when the preceding leg is still running.
-            string operation = clearQueue ? "MoveToPoint" : "AppendPoint";
-            if (clearQueue) GreenMoveClearQueue();
-            greenMoveOwner = a.Data.Me;
-            greenMoveTerritory = clientState?.TerritoryType ?? 0;
-            greenMoveMap = clientState?.MapId ?? 0;
-            greenMoveActive = true; // Failed IPC may have partially accepted input.
-            GreenMoveInvoke6(
-                operation,
-                ref (clearQueue ? ref greenMoveToPointSub : ref greenMoveAppendPointSub),
-                ref (clearQueue ? ref greenMoveToPointInvoke : ref greenMoveAppendPointInvoke),
-                target,
-                EffectiveGreenMoveTolerance,
-                float.IsFinite(GreenMoveSpeedMultiplier) && GreenMoveSpeedMultiplier > 0f ? GreenMoveSpeedMultiplier : 1f,
-                GreenMoveIgnoreY,
-                Math.Max(0, GreenMoveMaxCastWaitMs),
-                waitForQueuedCast ?? GreenMoveWaitForQueuedCast);
+            if (!a.Method.MoveTo(points, EffectiveGreenMoveTolerance, cancelOnInput: false))
+                throw new InvalidOperationException("可达鸭没有接受移动路径。");
+            moveSerial++;
+            moveOwner = a.Data.Me;
+            moveTerritory = clientState?.TerritoryType ?? 0;
+            moveMap = clientState?.MapId ?? 0;
+            moveActive = true;
+            lastLegStart = player.Position;
+            lastLeg = points;
             return true;
         }
         catch (Exception ex)
         {
-            greenMoveAborted = true;
-            WarnGreenMoveFailure(a, ex);
-            GreenMoveStopAndClear(a, force: true);
+            moveAborted = true;
+            a.Log.Error("可达鸭 MoveTo 调用失败，已保留指路。" + ex.Message);
+            StopMovement(a);
             return false;
         }
     }
 
-    private void GreenMoveClearQueue()
+    private void StopMovement(ScriptAccessory a)
     {
-        GreenMoveInvokeAction0("ClearQueue", ref greenMoveClearQueueSub, ref greenMoveClearQueueInvoke);
-    }
-
-    private void GreenMoveStopAndClear(ScriptAccessory a, bool force = false)
-    {
-        if (!greenMoveActive && !force) return;
-        // ClearQueue keeps the current point running. Always attempt Stop even
-        // if clearing throws; keep ownership on failure so the watchdog retries.
-        try { GreenMoveClearQueue(); }
-        catch (Exception ex) { WarnGreenMoveFailure(a, ex); }
-        try
+        lastLeg = Array.Empty<Vector3>();
+        lastLegStart = default;
+        if (!moveActive) return;
+        moveActive = false;
+        moveOwner = 0;
+        long serial = ++moveSerial;
+        void Stop()
         {
-            GreenMoveInvokeAction0("Stop", ref greenMoveStopSub, ref greenMoveStopInvoke);
-            greenMoveActive = false;
-            greenMoveOwner = 0;
+            lock (gate)
+            {
+                if (serial == moveSerial) a.Method.StopMove();
+            }
         }
-        catch (Exception ex) { WarnGreenMoveFailure(a, ex); }
-    }
-
-    private void WarnGreenMoveFailure(ScriptAccessory a, Exception ex)
-    {
-        if (warnedGreenMove) return;
-        warnedGreenMove = true;
-        a.Method.SendChat("/e PR GreenMove IPC调用失败，请确认PromeRotation已加载且GreenMove IPC已注册。");
-        a.Log.Error("PromeRotation GreenMove调用失败：" + ex.Message);
-    }
-
-    private static void GreenMoveInvoke6<T1>(
-        string name, ref object subscriber, ref MethodInfo invoke,
-        T1 target, float tolerance, float speed, bool ignoreY,
-        int maxCastWaitMs, bool waitForQueuedCast)
-    {
-        if (subscriber == null || invoke == null)
-        {
-            subscriber = CreateGreenMoveSubscriber<T1, float, float, bool, int, bool, object>(GreenMovePrefix + name);
-            invoke = subscriber.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
-                .FirstOrDefault(m => m.Name == "InvokeAction" && m.GetParameters().Length == 6)
-                ?? throw new MissingMethodException($"{name} missing InvokeAction.");
-        }
-        try { invoke.Invoke(subscriber, new object[] { target, tolerance, speed, ignoreY, maxCastWaitMs, waitForQueuedCast }); }
-        catch (TargetInvocationException ex) when (ex.InnerException != null) { throw ex.InnerException; }
-    }
-
-    private static void GreenMoveInvokeAction0(string name, ref object subscriber, ref MethodInfo invoke)
-    {
-        if (subscriber == null || invoke == null)
-        {
-            subscriber = CreateGreenMoveSubscriber<object>(GreenMovePrefix + name);
-            invoke = subscriber.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
-                .FirstOrDefault(m => m.Name == "InvokeAction" && m.GetParameters().Length == 0)
-                ?? throw new MissingMethodException($"{name} missing InvokeAction.");
-        }
-        try { invoke.Invoke(subscriber, Array.Empty<object>()); }
-        catch (TargetInvocationException ex) when (ex.InnerException != null) { throw ex.InnerException; }
-    }
-
-    private static object CreateGreenMoveSubscriber<TRet>(string name)
-    {
-        var plugin = GetKodakkuPluginInterface();
-        var method = plugin.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
-            .FirstOrDefault(m => m.Name == "GetIpcSubscriber" && m.IsGenericMethodDefinition && m.GetGenericArguments().Length == 1)
-            ?? throw new MissingMethodException("GetIpcSubscriber<TRet> not found.");
-        return method.MakeGenericMethod(typeof(TRet)).Invoke(plugin, new object[] { name })
-            ?? throw new InvalidOperationException($"{name} subscriber is null.");
-    }
-
-    private static object CreateGreenMoveSubscriber<T1, T2, T3, T4, T5, T6, TRet>(string name)
-    {
-        var plugin = GetKodakkuPluginInterface();
-        var method = plugin.GetType().GetMethods(BindingFlags.Instance | BindingFlags.Public)
-            .FirstOrDefault(m => m.Name == "GetIpcSubscriber" && m.IsGenericMethodDefinition && m.GetGenericArguments().Length == 7)
-            ?? throw new MissingMethodException("GetIpcSubscriber<T1,T2,T3,T4,T5,T6,TRet> not found.");
-        return method.MakeGenericMethod(typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6), typeof(TRet))
-                .Invoke(plugin, new object[] { name })
-            ?? throw new InvalidOperationException($"{name} subscriber is null.");
-    }
-
-    private static object GetKodakkuPluginInterface()
-    {
-        var service = typeof(ScriptAccessory).Assembly.GetType("KodakkuAssist.Data.Service")
-            ?? throw new TypeLoadException("KodakkuAssist.Data.Service not found.");
-        var property = service.GetProperty("PluginInterface", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-            ?? throw new MissingMemberException("KodakkuAssist.Data.Service.PluginInterface not found.");
-        return property.GetValue(null) ?? throw new InvalidOperationException("KodakkuAssist PluginInterface is null.");
+        if (movementFramework != null && !movementFramework.IsInFrameworkUpdateThread)
+            _ = movementFramework.RunOnFrameworkThread(Stop);
+        else Stop();
     }
 
     public void Dispose()
@@ -1553,8 +1597,8 @@ public class DragonsongP2Meteors : IDisposable
         lock (gate)
         {
             disposed = true;
+            if (accessory != null) Reset(accessory);
             UnregisterTestInputs();
-            if (accessory != null) { Reset(accessory); accessory.Method.RemoveDraw("^" + ManualPrefix); }
             accessory = null;
         }
     }
@@ -1589,13 +1633,7 @@ public class DragonsongP2Meteors : IDisposable
         return true;
     }
     private static float NormalizePlanningSpeed(float speed) => float.IsFinite(speed) ? Math.Clamp(speed, 3f, 12f) : 6f;
-    private float EffectiveOwnPlanningSpeed()
-    {
-        float speed = NormalizePlanningSpeed(PlanningSpeed);
-        if (EnableGreenMove && float.IsFinite(GreenMoveSpeedMultiplier) && GreenMoveSpeedMultiplier > 0)
-            speed *= Math.Clamp(GreenMoveSpeedMultiplier, 0.5f, 1.5f);
-        return speed;
-    }
+    private static float EffectiveOwnPlanningSpeed() => PlanningSpeed;
     private static float PolylineLength(Vector3 start, Vector3[] points)
     {
         float length = 0;
@@ -1638,7 +1676,9 @@ public class DragonsongP2Meteors : IDisposable
     }
 
     // Intersect each ray with the outer edges of the live ice/fire circles.
-    // The 0.08 m allowance protects the straight PR chords between samples.
+    // Short routes only: expand the ice/fire contour, then re-space the seven
+    // drops on that same curve. Do not expand the fence or the long arcs.
+    private const float ShortExtraClearance = 0.15f;
     private const float ShortFloor = 15f;
     private static float[] ShortCorridorRadii(float start, int count, Hazard[] hazards)
     {
@@ -1646,7 +1686,7 @@ public class DragonsongP2Meteors : IDisposable
         foreach (var h in hazards)
         {
             float d = Distance(h.Center, new(100, 0, 100));
-            float clearance = h.Radius + Margin + 0.08f;
+            float clearance = h.Radius + Margin + 0.08f + ShortExtraClearance;
             float bearing = Angle(h.Center);
             for (int i = 0; i < count; i++)
             {
@@ -1784,7 +1824,7 @@ public class DragonsongP2Meteors : IDisposable
         {
             float nearest = float.PositiveInfinity;
             foreach (var h in hazards) nearest = Math.Min(nearest, Distance(p, h.Center) - h.Radius);
-            return Math.Max(0, nearest - Margin);
+            return Math.Max(0, nearest - Margin - ShortExtraClearance);
         }
         float sum = 0;
         for (int i = 0; i < plan.Path.Length; i += CorridorStride) sum += Gap(plan.Path[i]);
@@ -1806,7 +1846,7 @@ public class DragonsongP2Meteors : IDisposable
             high = Math.Max(high, radius);
         }
         if (high - low < 0.65f) return false;
-        // Check the same vertices that are drawn and sent to GreenMove.
+        // Check the same vertices that are drawn and sent to MoveTo.
         low = high = Distance(plan.Points[1], center);
         bool inward = false, outward = false;
         int cursor = plan.PointIndices[1];
@@ -1995,7 +2035,7 @@ public class DragonsongP2Meteors : IDisposable
             hazards, firstSpeed, firstLimit)).ToArray();
         var secondPenalties = second.Select(p => ReferenceRoutePenalty(p, towers[1], towerTargets[1],
             hazards, secondSpeed, secondLimit)).ToArray();
-        // Account for a short opening window and PR's stop tolerance at the
+        // Account for a short opening window and MoveTo's stop tolerance at the
         // two seams where the other player's last drop approaches our first.
         static Vector3 EarlyDrop(Vector3 tower, Plan p, float speed)
         {
@@ -2069,7 +2109,7 @@ public class DragonsongP2Meteors : IDisposable
         double score = OpeningSpacingPenalty(plan, startTower, speed) + 1200 * CorridorGap(plan, hazards);
         if (plan.Degrees == 120)
             score += 1000 * plan.Points.Count(p =>
-                hazards.All(h => Distance(p, h.Center) > h.Radius + Margin + 0.10f));
+                hazards.All(h => Distance(p, h.Center) > h.Radius + Margin + ShortExtraClearance + 0.10f));
         float openingDistance = Distance(plan.Points[0], startTower);
         if (openingDistance > 2.9f) score += 2000 + (openingDistance - 2.9f) * 1000;
         score += openingDistance * 10;
@@ -2215,7 +2255,7 @@ public class DragonsongP2Meteors : IDisposable
         sweep = Math.Min(sweep, maxLength / radius);
         if (!float.IsFinite(sweep) || sweep <= 0) return null;
 
-        // Each of the six legs has the same angle and ends exactly on a PR waypoint.
+        // Each of the six legs has the same angle and ends exactly on a MoveTo waypoint.
         int perLeg = CorridorStride * Math.Max(1, (int)MathF.Ceiling(sweep / (6f * 2f * radians)));
         var path = new Vector3[6 * perLeg + 1];
         for (int i = 0; i < path.Length; i++)
@@ -2243,7 +2283,7 @@ public class DragonsongP2Meteors : IDisposable
         // The two starts determine the strategy. Karlin's end tower is a separate goal.
         float target = forcedAngle ?? PartnerStartAngleBand(ownTower, otherTower);
         // Six ARR movement windows must fit the configured role speed. Keep
-        // headroom for turning and PR path-following, with every drop interval
+        // headroom for turning and MoveTo path-following, with every drop interval
         // at least 6m to avoid meteor chain explosions.
         float maxStep = NormalizePlanningSpeed(speed) * MeteorIntervalSeconds * MovementBudgetRatio;
         float targetStep = TargetMeteorStep(target, maxStep);
