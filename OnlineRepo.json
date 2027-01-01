@@ -16,13 +16,13 @@
   {
     "Name": "龙诗P2 陨石落点",
     "Guid": "a3128a0e-14aa-4128-ac2e-61a5ed2b365b",
-    "Version": "0.0.3.7",
+    "Version": "0.0.3.8",
     "Author": "MewDust",
     "Repo": "https://github.com/MewDust/MeowKdy",
-    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/36592f165ace17e3c1f7dc95c928cc202fedbd59/MewDust/DragonsongP2Meteors.cs",
+    "DownloadUrl": "https://raw.githubusercontent.com/MewDust/MeowKdy/98360d2389e9b414100116fc44633041995fcb2a/MewDust/DragonsongP2Meteors.cs",
     "Note": "",
-    "UpdateInfo": "塔内预站位，按回放时序推进七颗陨石，确认末颗生成后提前回塔。",
-    "UpdateTime": "2026-12-31T08:39:58Z",
+    "UpdateInfo": "120°、150°路线与落点外移；移动改用可达鸭危险区、安全点与多点移动接口。",
+    "UpdateTime": "2027-01-01T17:38:41Z",
     "TerritoryIds": [
       968,
       1112,
